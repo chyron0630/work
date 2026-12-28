@@ -10,12 +10,12 @@ import {
   DetectedViolation,
   TAIWAN_TRAFFIC_LAWS,
   TrafficFlowLog,
-} from './src/domain/taiwanTrafficLaws.ts';
-import { createBaselineViolations } from './src/domain/seedData.ts';
+} from './src/domain/taiwanTrafficLaws';
+import { createBaselineViolations } from './src/domain/seedData';
 import {
   extractAndParseModelJson,
   isTransientAiError,
-} from './src/utils/aiResponseParser.ts';
+} from './src/utils/aiResponseParser';
 
 dotenv.config();
 
