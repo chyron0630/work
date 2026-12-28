@@ -4,8 +4,10 @@ import {
   clampSyncIntervalSec,
   computeFrameSignatureDelta,
   formatLatencyLabel,
+  formatUpstreamFreshness,
   getCaptureParamsForMode,
   isDuplicateLiveViolation,
+  shouldRecoverStalledVideo,
 } from './liveSyncState';
 
 test('clampSyncIntervalSec snaps to supported live sync cadences including 2s', () => {
@@ -44,3 +46,37 @@ test('formatLatencyLabel formats milliseconds and seconds cleanly', () => {
   assert.equal(formatLatencyLabel(740), '740 ms');
   assert.equal(formatLatencyLabel(1450), '1.5 秒');
 });
+
+test('shouldRecoverStalledVideo resets on progress and triggers recovery after threshold ticks', () => {
+  assert.deepEqual(shouldRecoverStalledVideo(10.0, 12.1, 2, 3), {
+    nextStalledTicks: 0,
+    shouldRecover: false,
+  });
+  assert.deepEqual(shouldRecoverStalledVideo(12.1, 12.1, 0, 3), {
+    nextStalledTicks: 1,
+    shouldRecover: false,
+  });
+  assert.deepEqual(shouldRecoverStalledVideo(12.1, 12.1, 2, 3), {
+    nextStalledTicks: 0,
+    shouldRecover: true,
+  });
+});
+
+test('formatUpstreamFreshness detects fresh vs stale static thumbnails', () => {
+  const now = Date.UTC(2026, 11, 28, 7, 0, 0);
+  const fresh = formatUpstreamFreshness(new Date(now - 20_000).toISOString(), now, 90_000);
+  assert.equal(fresh.isStale, false);
+  assert.equal(fresh.ageSec, 20);
+  assert.ok(fresh.timeLabel && fresh.timeLabel.includes(':'));
+
+  const stale = formatUpstreamFreshness(new Date(now - 240_000).toISOString(), now, 90_000);
+  assert.equal(stale.isStale, true);
+  assert.equal(stale.ageSec, 240);
+
+  assert.deepEqual(formatUpstreamFreshness(null, now), {
+    timeLabel: null,
+    ageSec: null,
+    isStale: false,
+  });
+});
+

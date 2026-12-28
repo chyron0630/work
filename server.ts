@@ -48,16 +48,24 @@ function writeStore(store: LocalStore): void {
 
 let cachedSnapshotBuffer: Buffer | null = null;
 let cachedSnapshotUpdatedAt = '';
+let cachedSnapshotEtag = '';
 
-async function fetchLatestCameraSnapshot(): Promise<{ buffer: Buffer; updatedAt: string }> {
+async function fetchLatestCameraSnapshot(): Promise<{
+  buffer: Buffer;
+  updatedAt: string;
+  etag: string;
+}> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), 7000);
   try {
     const url = `${CAMERA_METADATA.snapshotUpstreamUrl}?t=${Date.now()}`;
     const resp = await fetch(url, {
       signal: controller.signal,
+      cache: 'no-store',
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; TrafficMonitor/1.0)',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
         Referer: 'https://tw.live/',
       },
     });
@@ -71,10 +79,15 @@ async function fetchLatestCameraSnapshot(): Promise<{ buffer: Buffer; updatedAt:
     }
     cachedSnapshotBuffer = buffer;
     cachedSnapshotUpdatedAt = resp.headers.get('last-modified') || new Date().toISOString();
-    return { buffer, updatedAt: cachedSnapshotUpdatedAt };
+    cachedSnapshotEtag = resp.headers.get('etag') || `${buffer.length}`;
+    return { buffer, updatedAt: cachedSnapshotUpdatedAt, etag: cachedSnapshotEtag };
   } catch (err) {
     if (cachedSnapshotBuffer) {
-      return { buffer: cachedSnapshotBuffer, updatedAt: cachedSnapshotUpdatedAt };
+      return {
+        buffer: cachedSnapshotBuffer,
+        updatedAt: cachedSnapshotUpdatedAt,
+        etag: cachedSnapshotEtag,
+      };
     }
     throw err;
   } finally {
@@ -117,11 +130,13 @@ async function startServer() {
   // Live NWT0582 snapshot proxy (CORS-safe for canvas capture & Gemini Vision)
   app.get('/api/cam/snapshot', async (_req, res) => {
     try {
-      const { buffer, updatedAt } = await fetchLatestCameraSnapshot();
+      const { buffer, updatedAt, etag } = await fetchLatestCameraSnapshot();
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('X-Camera-Id', CAMERA_METADATA.id);
       res.setHeader('X-Upstream-Updated', updatedAt);
+      res.setHeader('X-Upstream-Etag', etag);
+      res.setHeader('Access-Control-Expose-Headers', 'X-Upstream-Updated, X-Upstream-Etag');
       res.send(buffer);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to fetch live camera snapshot';

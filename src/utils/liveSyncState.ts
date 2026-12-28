@@ -73,3 +73,54 @@ export function formatLatencyLabel(latencyMs: number | null): string {
   }
   return `${(Math.round(latencyMs / 100) / 10).toFixed(1)} 秒`;
 }
+
+/**
+ * Determines whether a live HLS video element has frozen/stalled and requires
+ * automatic live-edge seek or reload recovery.
+ */
+export function shouldRecoverStalledVideo(
+  prevTime: number,
+  currentTime: number,
+  stalledTicks: number,
+  thresholdTicks: number = 3
+): { nextStalledTicks: number; shouldRecover: boolean } {
+  const advanced = Number.isFinite(currentTime) && currentTime > prevTime + 0.05;
+  if (advanced) {
+    return { nextStalledTicks: 0, shouldRecover: false };
+  }
+  const nextTicks = stalledTicks + 1;
+  if (nextTicks >= thresholdTicks) {
+    return { nextStalledTicks: 0, shouldRecover: true };
+  }
+  return { nextStalledTicks: nextTicks, shouldRecover: false };
+}
+
+/**
+ * Evaluates whether the upstream static snapshot timestamp (e.g. tw.live poster
+ * cached for 5 minutes) is stale compared to current wall-clock time.
+ */
+export function formatUpstreamFreshness(
+  upstreamTimestamp: string | null,
+  nowMs: number = Date.now(),
+  staleThresholdMs: number = 90_000
+): { timeLabel: string | null; ageSec: number | null; isStale: boolean } {
+  if (!upstreamTimestamp) {
+    return { timeLabel: null, ageSec: null, isStale: false };
+  }
+  const parsedMs = Date.parse(upstreamTimestamp);
+  if (!Number.isFinite(parsedMs)) {
+    return { timeLabel: null, ageSec: null, isStale: false };
+  }
+  const ageMs = Math.max(0, nowMs - parsedMs);
+  const ageSec = Math.floor(ageMs / 1000);
+  const d = new Date(parsedMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return {
+    timeLabel: `${hh}:${mm}:${ss}`,
+    ageSec,
+    isStale: ageMs >= staleThresholdMs,
+  };
+}
+

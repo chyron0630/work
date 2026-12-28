@@ -40,10 +40,12 @@ import {
   clampSyncIntervalSec,
   computeFrameSignatureDelta,
   formatLatencyLabel,
+  formatUpstreamFreshness,
   getCaptureParamsForMode,
   HlsConnectionStage,
   isDuplicateLiveViolation,
   LiveFeedMode,
+  shouldRecoverStalledVideo,
 } from '../utils/liveSyncState';
 
 interface AiAnalysisResponse {
@@ -111,13 +113,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 }) => {
   // Default to live HLS stream mode with automatic real-time synchronized AI recognition ON
   const [feedMode, setFeedMode] = useState<LiveFeedMode>('hls');
-  const [hlsStage, setHlsStage] = useState<HlsConnectionStage>('trying-proxy');
+  const [hlsStage, setHlsStage] = useState<HlsConnectionStage>('trying-direct');
   const [hlsRetryNonce, setHlsRetryNonce] = useState(0);
+  const [hlsSnapshotReady, setHlsSnapshotReady] = useState(false);
 
-  // Double-buffered live NWT0582 snapshot URL (prevents flicker during high-frequency refresh)
-  const [snapshotUrl, setSnapshotUrl] = useState<string>(`/api/cam/snapshot?t=${Date.now()}`);
+  // Single-fetch Blob-backed NWT0582 fallback snapshot URL (zero double-fetch, zero flicker)
+  const [snapshotUrl, setSnapshotUrl] = useState<string>('');
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [upstreamUpdatedAt, setUpstreamUpdatedAt] = useState<string | null>(null);
   const [liveClock, setLiveClock] = useState<string>(() => formatTaiwanTimestamp());
 
   // Live screen/tab capture stream & uploaded media
@@ -152,6 +156,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [activeAlertBanner, setActiveAlertBanner] = useState<DetectedViolation | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -159,6 +164,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const uploadVideoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
+  const snapshotBlobUrlRef = useRef<string | null>(null);
+  const snapshotFetchInFlightRef = useRef(false);
+  const snapshotLoadedRef = useRef(false);
   const inFlightRef = useRef(false);
   const recentLawAlertRef = useRef<Record<string, number>>({});
   const lastFrameSignatureRef = useRef<number[] | null>(null);
@@ -171,46 +179,93 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     return () => window.clearInterval(t);
   }, []);
 
-  // Preload next NWT0582 frame offscreen so visible frame updates cleanly without flashing
-  const refreshSnapshotSmoothly = useCallback(() => {
-    const nextUrl = `/api/cam/snapshot?t=${Date.now()}`;
-    const preloader = new Image();
-    preloader.onload = () => {
-      setSnapshotUrl(nextUrl);
+  // Single-fetch, non-overlapping Blob loader for /api/cam/snapshot (prevents no-store double fetch & request pileup)
+  const refreshSnapshotSmoothly = useCallback(async (signal?: AbortSignal) => {
+    if (snapshotFetchInFlightRef.current) return;
+    snapshotFetchInFlightRef.current = true;
+    try {
+      const resp = await fetch(`/api/cam/snapshot?t=${Date.now()}`, {
+        cache: 'no-store',
+        signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const updatedHeader = resp.headers.get('X-Upstream-Updated');
+      if (updatedHeader) {
+        setUpstreamUpdatedAt(updatedHeader);
+      }
+      const blob = await resp.blob();
+      if (signal?.aborted) return;
+      const nextBlobUrl = URL.createObjectURL(blob);
+      const prevBlobUrl = snapshotBlobUrlRef.current;
+      snapshotBlobUrlRef.current = nextBlobUrl;
+      setSnapshotUrl(nextBlobUrl);
+      snapshotLoadedRef.current = true;
       setSnapshotLoaded(true);
       setSnapshotError(null);
-    };
-    preloader.onerror = () => {
-      if (!snapshotLoaded) {
-        setSnapshotError('即時影像暫時無法連線，請點擊重新整理。');
+      if (prevBlobUrl) {
+        // Delay revoking previous blob URL slightly until the <img> swaps cleanly
+        window.setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 1500);
       }
-    };
-    preloader.src = nextUrl;
-  }, [snapshotLoaded]);
+    } catch (err) {
+      if (signal?.aborted) return;
+      if (!snapshotLoadedRef.current) {
+        const detail = err instanceof Error ? err.message : '連線逾時';
+        setSnapshotError(`即時影像暫時無法連線（${detail}），請點擊重新整理。`);
+      }
+    } finally {
+      snapshotFetchInFlightRef.current = false;
+    }
+  }, []);
 
-  // High-frequency live snapshot polling (used in snapshot mode OR when HLS falls back outside Taiwan)
+  const usesHlsTransport = feedMode === 'hls' || feedMode === 'snapshot';
+  const isHlsLivePlaying =
+    usesHlsTransport && (hlsStage === 'playing-proxy' || hlsStage === 'playing-direct');
+  const isHlsConnecting =
+    usesHlsTransport && (hlsStage === 'trying-proxy' || hlsStage === 'trying-direct');
+
+  // Show fallback <img> whenever HLS is connecting or unavailable (or before first 1-FPS canvas frame is drawn)
   const showingSnapshotFallback =
-    feedMode === 'snapshot' || (feedMode === 'hls' && hlsStage === 'fallback-snapshot');
+    usesHlsTransport &&
+    (hlsStage === 'fallback-snapshot' ||
+      isHlsConnecting ||
+      (feedMode === 'snapshot' && !hlsSnapshotReady));
 
+  // Non-overlapping fallback snapshot polling (runs only when live HLS is not actively supplying frames)
   useEffect(() => {
     if (!showingSnapshotFallback) return;
-    refreshSnapshotSmoothly();
-    const timer = window.setInterval(() => {
-      refreshSnapshotSmoothly();
-    }, 3000);
-    return () => window.clearInterval(timer);
+    const controller = new AbortController();
+    let timerId: number | undefined;
+    let active = true;
+
+    const pollLoop = async () => {
+      await refreshSnapshotSmoothly(controller.signal);
+      if (active && !controller.signal.aborted) {
+        timerId = window.setTimeout(pollLoop, 3000);
+      }
+    };
+
+    pollLoop();
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (timerId) window.clearTimeout(timerId);
+    };
   }, [showingSnapshotFallback, refreshSnapshotSmoothly]);
 
-  // HLS live stream connection pipeline:
-  // 1) Try same-origin server HLS proxy (/api/cam/hls/live.m3u8) for CORS-clean canvas capture
-  // 2) If server region cannot reach ntpc.gov.tw, try direct browser HLS (works in Taiwan!)
-  // 3) If browser also cannot reach HLS within timeout, smoothly fall back to 3s high-frequency NWT0582 live feed
+  // Direct-first HLS live stream pipeline (powers both HLS continuous stream AND 1-FPS High-Frequency Live Frame mode):
+  // 1) Try direct browser HLS (https://cctvatis1.ntpc.gov.tw/hls/C000582/live.m3u8) first — connects fast for Taiwan users just like tw.live
+  // 2) If direct fails (e.g. non-TW geo-block), try same-origin server proxy (/api/cam/hls/live.m3u8)
+  // 3) If both fail, cleanly fall back to /api/cam/snapshot Blob polling without freezing
   useEffect(() => {
-    if (feedMode !== 'hls') {
+    if (!usesHlsTransport) {
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
         hlsInstanceRef.current = null;
       }
+      setHlsSnapshotReady(false);
       setHlsStage('idle');
       return;
     }
@@ -220,6 +275,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
     let cancelled = false;
     let activeTimeout: number | undefined;
+    let recoveryAttempts = 0;
 
     const cleanupHls = () => {
       if (activeTimeout) {
@@ -234,47 +290,66 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
     const attachHlsUrl = (
       url: string,
-      stage: 'trying-proxy' | 'trying-direct',
+      stage: 'trying-direct' | 'trying-proxy',
+      timeoutMs: number,
       onFailure: () => void
     ) => {
       if (cancelled) return;
       cleanupHls();
+      recoveryAttempts = 0;
       setHlsStage(stage);
+      let connected = false;
 
       activeTimeout = window.setTimeout(() => {
-        if (!cancelled) {
+        if (!cancelled && !connected) {
           onFailure();
         }
-      }, 4000);
+      }, timeoutMs);
 
       if (Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: true,
-          liveSyncDurationCount: 1,
-          manifestLoadingTimeOut: 3500,
-          manifestLoadingMaxRetry: 0,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 6,
+          maxBufferLength: 10,
+          manifestLoadingTimeOut: Math.max(3500, timeoutMs - 1500),
+          manifestLoadingMaxRetry: stage === 'trying-direct' ? 1 : 0,
+          fragLoadingTimeOut: 9000,
+          fragLoadingMaxRetry: 3,
         });
         hlsInstanceRef.current = hls;
         hls.loadSource(url);
         hls.attachMedia(videoEl);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (cancelled) return;
+          connected = true;
           if (activeTimeout) window.clearTimeout(activeTimeout);
-          setHlsStage(stage === 'trying-proxy' ? 'playing-proxy' : 'playing-direct');
+          setHlsStage(stage === 'trying-direct' ? 'playing-direct' : 'playing-proxy');
           videoEl.play().catch(() => {});
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal && !cancelled) {
-            onFailure();
+          if (!data.fatal || cancelled) return;
+          if (connected && recoveryAttempts < 2) {
+            recoveryAttempts += 1;
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              hls.recoverMediaError();
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              hls.startLoad();
+              return;
+            }
           }
+          onFailure();
         });
       } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
         videoEl.src = url;
         videoEl.onloadedmetadata = () => {
           if (cancelled) return;
+          connected = true;
           if (activeTimeout) window.clearTimeout(activeTimeout);
-          setHlsStage(stage === 'trying-proxy' ? 'playing-proxy' : 'playing-direct');
+          setHlsStage(stage === 'trying-direct' ? 'playing-direct' : 'playing-proxy');
           videoEl.play().catch(() => {});
         };
         videoEl.onerror = () => {
@@ -285,11 +360,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       }
     };
 
-    // Start Step 1 (proxy) -> Step 2 (direct browser HLS) -> Step 3 (seamless high-frequency live feed)
-    attachHlsUrl('/api/cam/hls/live.m3u8', 'trying-proxy', () => {
-      attachHlsUrl(CAMERA_METADATA.hlsUrl, 'trying-direct', () => {
+    // Step 1: Direct browser HLS (8.5s) -> Step 2: Server proxy (3.8s) -> Step 3: Snapshot fallback
+    attachHlsUrl(CAMERA_METADATA.hlsUrl, 'trying-direct', 8500, () => {
+      attachHlsUrl('/api/cam/hls/live.m3u8', 'trying-proxy', 3800, () => {
         if (!cancelled) {
           cleanupHls();
+          setHlsSnapshotReady(false);
           setHlsStage('fallback-snapshot');
         }
       });
@@ -299,9 +375,75 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       cancelled = true;
       cleanupHls();
     };
-  }, [feedMode, hlsRetryNonce]);
+  }, [usesHlsTransport, hlsRetryNonce]);
 
-  // Cleanup screen capture and uploaded blob URLs on unmount
+  // Anti-freeze HLS playback watchdog: automatically jumps back to live edge if video stops advancing
+  useEffect(() => {
+    if (!isHlsLivePlaying) return;
+    let prevTime = videoRef.current?.currentTime ?? 0;
+    let stalledTicks = 0;
+
+    const watchdog = window.setInterval(() => {
+      const videoEl = videoRef.current;
+      const hls = hlsInstanceRef.current;
+      if (!videoEl) return;
+
+      const check = shouldRecoverStalledVideo(prevTime, videoEl.currentTime, stalledTicks, 3);
+      prevTime = videoEl.currentTime;
+      stalledTicks = check.nextStalledTicks;
+
+      if (check.shouldRecover) {
+        if (hls) {
+          const livePos = hls.liveSyncPosition;
+          if (typeof livePos === 'number' && Number.isFinite(livePos) && livePos > 0) {
+            try {
+              videoEl.currentTime = livePos;
+            } catch {
+              // Ignore seek errors on unbuffered ranges
+            }
+          }
+          hls.startLoad();
+        }
+        videoEl.play().catch(() => {});
+      }
+    }, 2500);
+
+    return () => window.clearInterval(watchdog);
+  }, [isHlsLivePlaying]);
+
+  // True 1-FPS Live Frame Sampler for "高頻即時畫面" mode when HLS is connected (never stuck on 5-min static poster)
+  useEffect(() => {
+    if (feedMode !== 'snapshot' || !isHlsLivePlaying) {
+      setHlsSnapshotReady(false);
+      return;
+    }
+
+    const drawLatestFrame = () => {
+      const videoEl = videoRef.current;
+      const canvas = snapshotCanvasRef.current;
+      if (!videoEl || !canvas || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+        return;
+      }
+      if (canvas.width !== videoEl.videoWidth || canvas.height !== videoEl.videoHeight) {
+        canvas.width = videoEl.videoWidth;
+        canvas.height = videoEl.videoHeight;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      try {
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        setHlsSnapshotReady(true);
+      } catch {
+        // Fallback image stays visible if canvas read is restricted
+      }
+    };
+
+    drawLatestFrame();
+    const sampler = window.setInterval(drawLatestFrame, 1000);
+    return () => window.clearInterval(sampler);
+  }, [feedMode, isHlsLivePlaying]);
+
+  // Cleanup screen capture, snapshot blob, and uploaded blob URLs on unmount
   useEffect(() => {
     return () => {
       if (screenStreamRef.current) {
@@ -309,6 +451,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       }
       if (uploadedMediaUrl) {
         URL.revokeObjectURL(uploadedMediaUrl);
+      }
+      if (snapshotBlobUrlRef.current) {
+        URL.revokeObjectURL(snapshotBlobUrlRef.current);
       }
     };
   }, [uploadedMediaUrl]);
@@ -368,7 +513,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       return { element: null, label: '等待上傳影像' };
     }
     if (
-      feedMode === 'hls' &&
+      usesHlsTransport &&
       (hlsStage === 'playing-proxy' || hlsStage === 'playing-direct') &&
       videoRef.current &&
       videoRef.current.readyState >= 2
@@ -376,13 +521,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       return {
         element: videoRef.current,
         label:
-          hlsStage === 'playing-proxy'
-            ? 'NWT0582 HLS 直播影格'
-            : 'NWT0582 直播串流（同步擷取）',
+          feedMode === 'snapshot'
+            ? 'NWT0582 直播即時取幀 (1s)'
+            : hlsStage === 'playing-direct'
+            ? 'NWT0582 HLS 直播直連影格'
+            : 'NWT0582 HLS 直播影格',
       };
     }
-    return { element: imgRef.current, label: 'NWT0582 高頻即時畫面' };
-  }, [feedMode, hlsStage, screenStreamActive, uploadedMediaType]);
+    return { element: imgRef.current, label: 'NWT0582 官方縮圖備援' };
+  }, [feedMode, hlsStage, screenStreamActive, uploadedMediaType, usesHlsTransport]);
 
   // Core synchronized frame analysis function (non-overlapping, real-time Gemini Vision)
   const runAiAnalysis = useCallback(
@@ -713,19 +860,20 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     (v) => !v.acknowledged && v.status !== 'dismissed'
   ).length;
 
-  const isHlsLivePlaying =
-    feedMode === 'hls' && (hlsStage === 'playing-proxy' || hlsStage === 'playing-direct');
-  const isHlsConnecting =
-    feedMode === 'hls' && (hlsStage === 'trying-proxy' || hlsStage === 'trying-direct');
+  const upstreamFreshness = formatUpstreamFreshness(upstreamUpdatedAt);
 
   const streamBadgeText =
     feedMode === 'screen' && screenStreamActive
       ? '直播分頁擷取中'
+      : feedMode === 'snapshot' && isHlsLivePlaying && hlsSnapshotReady
+      ? '高頻即時擷取 (1s)'
       : isHlsLivePlaying
       ? 'HLS 即時直播'
       : feedMode === 'upload'
       ? '本地影像播放'
-      : '高頻即時影像 (3s)';
+      : isHlsConnecting
+      ? '連線 HLS 直播中'
+      : '官方縮圖輪詢 (3s)';
 
   return (
     <div className="space-y-6">
@@ -879,37 +1027,54 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             data-testid="live-monitor-viewport"
             className="relative w-full aspect-video bg-slate-950 overflow-hidden select-none"
           >
-            {/* HLS Live Video Element (visible when HLS stream is actively playing) */}
-            {feedMode === 'hls' && (
+            {/* HLS Live Video Element (kept mounted without display:none so Chrome never pauses decoding during 1-FPS sampling) */}
+            {usesHlsTransport && (
               <video
                 ref={videoRef}
                 muted
                 autoPlay
                 playsInline
-                crossOrigin={hlsStage === 'playing-proxy' ? 'anonymous' : undefined}
                 className={`w-full h-full object-contain bg-slate-950 ${
-                  isHlsLivePlaying ? 'block' : 'hidden'
+                  feedMode === 'hls' && isHlsLivePlaying
+                    ? 'relative z-10 opacity-100'
+                    : 'absolute inset-0 opacity-0 pointer-events-none'
                 }`}
               />
             )}
 
-            {/* High-Frequency NWT0582 Live Frame (shown in snapshot mode OR seamless HLS fallback) */}
-            {(showingSnapshotFallback || isHlsConnecting) && (
+            {/* True 1-FPS Live Frame Canvas when High-Frequency Mode is backed by real HLS stream */}
+            {feedMode === 'snapshot' && isHlsLivePlaying && (
+              <canvas
+                ref={snapshotCanvasRef}
+                aria-label="新北市板橋區中山路1段、新站路 NWT0582 每秒即時取幀畫面"
+                className={`w-full h-full object-contain bg-slate-950 ${
+                  hlsSnapshotReady ? 'relative z-10 block' : 'hidden'
+                }`}
+              />
+            )}
+
+            {/* Fallback NWT0582 Snapshot (shown while HLS connects or when NTPC HLS is geo-blocked) */}
+            {showingSnapshotFallback && (
               <>
-                <img
-                  ref={imgRef}
-                  src={snapshotUrl}
-                  alt="新北市板橋區中山路1段、新站路 NWT0582 即時交通直播畫面"
-                  referrerPolicy="no-referrer"
-                  onLoad={() => {
-                    setSnapshotLoaded(true);
-                    setSnapshotError(null);
-                  }}
-                  onError={() => {
-                    setSnapshotError('即時影像暫時無法連線，請點擊重新整理。');
-                  }}
-                  className="w-full h-full object-contain bg-slate-950"
-                />
+                {snapshotUrl && (
+                  <img
+                    ref={imgRef}
+                    src={snapshotUrl}
+                    alt="新北市板橋區中山路1段、新站路 NWT0582 即時交通直播畫面"
+                    referrerPolicy="no-referrer"
+                    onLoad={() => {
+                      snapshotLoadedRef.current = true;
+                      setSnapshotLoaded(true);
+                      setSnapshotError(null);
+                    }}
+                    onError={() => {
+                      if (!snapshotLoadedRef.current) {
+                        setSnapshotError('即時影像暫時無法連線，請點擊重新整理。');
+                      }
+                    }}
+                    className="w-full h-full object-contain bg-slate-950"
+                  />
+                )}
                 {!snapshotLoaded && !snapshotError && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-slate-300 gap-2">
                     <Loader2 className="w-6 h-6 animate-spin" aria-hidden="true" />
@@ -922,7 +1087,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     <p className="text-sm max-w-md">{snapshotError}</p>
                     <button
                       type="button"
-                      onClick={refreshSnapshotSmoothly}
+                      onClick={() => refreshSnapshotSmoothly()}
                       className="px-4 py-2 text-xs font-medium bg-white text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
                     >
                       重新連線畫面
@@ -994,7 +1159,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               <svg
                 viewBox="0 0 1000 1000"
                 preserveAspectRatio="none"
-                className="absolute inset-0 w-full h-full pointer-events-none"
+                className="absolute inset-0 z-20 w-full h-full pointer-events-none"
                 aria-label="AI 辨識目標框選覆蓋層"
               >
                 {overlayBoxes.map((box, index) => {
@@ -1025,7 +1190,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
             {/* Crisp Non-Stretched HTML Bounding Box Labels */}
             {overlayBoxes.length > 0 && (
-              <div className="absolute inset-0 pointer-events-none overflow-hidden">
+              <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
                 {overlayBoxes.map((box, idx) => {
                   const leftPct = Math.max(0, Math.min(82, box.xmin / 10));
                   const topPct = Math.max(2, Math.min(90, box.ymin / 10));
@@ -1048,14 +1213,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
             {/* Live AI Sync Scanning Indicator (top-right, real active streaming telemetry) */}
             {isAnalyzing && (
-              <div className="absolute top-3 right-3 bg-slate-950/85 text-slate-100 px-3 py-1.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 pointer-events-none">
+              <div className="absolute top-3 right-3 z-20 bg-slate-950/85 text-slate-100 px-3 py-1.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 pointer-events-none">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" aria-hidden="true" />
                 <span>即時影格 AI 辨識中</span>
               </div>
             )}
 
             {/* Measured Scrim Overlay for Live Stream Metadata */}
-            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] sm:text-xs text-slate-100 pointer-events-none">
+            <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] sm:text-xs text-slate-100 pointer-events-none">
               <div className="flex items-center gap-1.5 font-mono-tabular whitespace-nowrap">
                 <span
                   className={`inline-block w-2 h-2 rounded-full ${
@@ -1107,8 +1272,21 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               <span className="font-semibold text-slate-900">
                 推論耗時 {formatLatencyLabel(lastLatencyMs)}
               </span>
-              {feedMode === 'hls' && hlsStage === 'fallback-snapshot' && (
+              {usesHlsTransport && hlsStage === 'fallback-snapshot' && (
                 <>
+                  {upstreamFreshness.timeLabel && (
+                    <>
+                      <span className="text-slate-300" aria-hidden="true">
+                        /
+                      </span>
+                      <span
+                        title="tw.live 靜態縮圖約每 5 分鐘更新，建議重試 HLS 即時串流或擷取直播分頁"
+                        className={upstreamFreshness.isStale ? 'text-amber-700 font-medium' : ''}
+                      >
+                        縮圖更新 {upstreamFreshness.timeLabel}
+                      </span>
+                    </>
+                  )}
                   <span className="text-slate-300" aria-hidden="true">
                     /
                   </span>
@@ -1220,7 +1398,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               {showingSnapshotFallback && (
                 <button
                   type="button"
-                  onClick={refreshSnapshotSmoothly}
+                  onClick={() => refreshSnapshotSmoothly()}
                   aria-label="立即更新監視器畫面"
                   className="p-2 text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
                 >
