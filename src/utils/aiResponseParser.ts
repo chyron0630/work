@@ -50,3 +50,15 @@ export function isTransientAiError(err: unknown): boolean {
     msg
   );
 }
+
+/**
+ * Detects model-not-found or unsupported endpoint errors (e.g. when running
+ * on external hosting like Vercel with a public API key lacking sandbox aliases).
+ */
+export function isModelUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /404|NOT_FOUND|not found|not supported|unknown model|invalid model|interactions.*400|INVALID_ARGUMENT/i.test(
+    msg
+  );
+}
+

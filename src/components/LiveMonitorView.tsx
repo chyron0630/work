@@ -50,6 +50,7 @@ import {
   shouldAutoRetryHlsFromFallback,
   shouldForceHlsReconnect,
   shouldRecoverStalledVideo,
+  shouldShowFirstFrameCurtain,
   shouldUseCommitCanvas,
 } from '../utils/liveSyncState';
 import {
@@ -267,6 +268,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [delayLockEnabled, setDelayLockEnabled] = useState(true);
   const [canvasTainted, setCanvasTainted] = useState(false);
   const [delayCanvasReady, setDelayCanvasReady] = useState(false);
+  const [firstScanTimedOut, setFirstScanTimedOut] = useState(false);
   const [activeDelayReadoutMs, setActiveDelayReadoutMs] = useState<number>(0);
   const [bufferAheadReadoutMs, setBufferAheadReadoutMs] = useState<number>(0);
   const [syncStage, setSyncStage] = useState<
@@ -698,6 +700,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const effectiveDelayLock = shouldUseCommitCanvas(delayLockEnabled, canvasTainted);
   const useDelayLockCanvas = effectiveDelayLock && hasActiveMovingVideo;
+
+  // Never trap the viewer behind a black spinner for more than 3.5s if AI is slow or unavailable
+  useEffect(() => {
+    if (!effectiveDelayLock || delayCanvasReady) {
+      setFirstScanTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFirstScanTimedOut(true);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [effectiveDelayLock, delayCanvasReady, feedMode, uploadedMediaUrl]);
 
   useEffect(() => {
     if (feedMode !== 'snapshot' || !isHlsLivePlaying || useDelayLockCanvas) {
@@ -1442,7 +1456,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           : err instanceof Error
           ? err.message
           : 'AI 影像辨識暫時失敗';
-        if (manualTrigger || consecutiveErrorsRef.current >= 3) {
+        if (manualTrigger || !delayCanvasReadyRef.current || consecutiveErrorsRef.current >= 3) {
           setAnalysisError(message);
         }
       } finally {
@@ -1679,13 +1693,29 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const upstreamFreshness = formatUpstreamFreshness(upstreamUpdatedAt);
 
+  const showFirstFrameCurtain = shouldShowFirstFrameCurtain({
+    effectiveDelayLock,
+    delayCanvasReady,
+    firstScanTimedOut,
+    hasAnalysisError: Boolean(analysisError),
+    liveSyncEnabled,
+    hasSnapshotError: Boolean(snapshotError),
+    waitingForScreenShare: feedMode === 'screen' && !screenStreamActive,
+  });
+
   const streamBadgeText =
     effectiveDelayLock && delayCanvasReady
       ? useDelayLockCanvas
         ? `辨識完畢釋出 (-${(activeDelayReadoutMs / 1000).toFixed(1)}s)`
         : '辨識完畢同步釋出'
       : effectiveDelayLock
-      ? '首幀 AI 辨識同步中'
+      ? analysisError
+        ? '即時畫面（AI 待重試）'
+        : !liveSyncEnabled
+        ? '即時畫面（AI 暫停）'
+        : firstScanTimedOut
+        ? '即時畫面（背景辨識中）'
+        : '首幀 AI 辨識同步中'
       : delayLockEnabled && canvasTainted && isHlsLivePlaying
       ? 'HLS 直連串流（覆蓋層同步）'
       : feedMode === 'screen' && screenStreamActive
@@ -1870,21 +1900,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               />
             )}
 
-            {/* Calm holding overlay while awaiting the very first AI-verified frame */}
-            {effectiveDelayLock &&
-              !delayCanvasReady &&
-              !snapshotError &&
-              !(feedMode === 'screen' && !screenStreamActive) && (
-                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950 text-slate-200 gap-2.5 px-6 text-center">
-                  <Loader2 className="w-6 h-6 animate-spin text-sky-400" aria-hidden="true" />
-                  <span className="text-sm font-medium">
-                    首幀 AI 辨識同步中，完成後釋出穩定畫面...
-                  </span>
-                  <span className="text-xs text-slate-400">
-                    已啟用「辨識完再釋出」模式，確保每一幀畫面與辨識框完全鎖定不閃爍
-                  </span>
-                </div>
-              )}
+            {/* Calm holding overlay while awaiting the very first AI-verified frame (auto-lifts after 3.5s or on error so live video is never hidden) */}
+            {showFirstFrameCurtain && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950 text-slate-200 gap-2.5 px-6 text-center">
+                <Loader2 className="w-6 h-6 animate-spin text-sky-400" aria-hidden="true" />
+                <span className="text-sm font-medium">
+                  首幀 AI 辨識同步中，完成後釋出穩定畫面...
+                </span>
+                <span className="text-xs text-slate-400">
+                  已啟用「辨識完再釋出」模式，確保每一幀畫面與辨識框完全鎖定不閃爍
+                </span>
+              </div>
+            )}
 
             {/* HLS Live Video Element (kept at opacity-100 behind opaque z-10 canvas so Chromium never throttles/pauses video decoding) */}
             {usesHlsTransport && (
@@ -1946,8 +1973,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     }
                   />
                 )}
-                {!effectiveDelayLock && !snapshotLoaded && !snapshotError && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-slate-300 gap-2">
+                {!showFirstFrameCurtain && !snapshotLoaded && !snapshotError && (
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/90 text-slate-300 gap-2">
                     <Loader2 className="w-6 h-6 animate-spin" aria-hidden="true" />
                     <span className="text-xs">正在連線 NWT0582 直播畫面...</span>
                   </div>

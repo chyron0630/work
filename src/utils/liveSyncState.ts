@@ -172,4 +172,30 @@ export function shouldAutoRetryHlsFromFallback(
   return hadSuccessfulHls && hlsStage === 'fallback-snapshot';
 }
 
+/**
+ * Controls the opaque first-frame holding curtain in commit-before-display mode.
+ * Never traps the viewer on a blank spinner if the first AI scan exceeds the
+ * brief grace period, fails with an error, or if live AI sync is paused.
+ */
+export function shouldShowFirstFrameCurtain(params: {
+  effectiveDelayLock: boolean;
+  delayCanvasReady: boolean;
+  firstScanTimedOut: boolean;
+  hasAnalysisError: boolean;
+  liveSyncEnabled: boolean;
+  hasSnapshotError: boolean;
+  waitingForScreenShare: boolean;
+}): boolean {
+  return (
+    params.effectiveDelayLock &&
+    !params.delayCanvasReady &&
+    !params.firstScanTimedOut &&
+    !params.hasAnalysisError &&
+    params.liveSyncEnabled &&
+    !params.hasSnapshotError &&
+    !params.waitingForScreenShare
+  );
+}
+
+
 

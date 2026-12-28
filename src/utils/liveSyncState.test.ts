@@ -11,6 +11,7 @@ import {
   shouldAutoRetryHlsFromFallback,
   shouldForceHlsReconnect,
   shouldRecoverStalledVideo,
+  shouldShowFirstFrameCurtain,
   shouldUseCommitCanvas,
 } from './liveSyncState';
 
@@ -113,6 +114,26 @@ test('shouldAutoRetryHlsFromFallback retries only when HLS previously succeeded 
   assert.equal(shouldAutoRetryHlsFromFallback(false, 'fallback-snapshot'), false);
   assert.equal(shouldAutoRetryHlsFromFallback(true, 'playing-direct'), false);
   assert.equal(shouldAutoRetryHlsFromFallback(true, 'trying-direct'), false);
+});
+
+test('shouldShowFirstFrameCurtain shows only briefly before first AI commit and lifts on timeout, error, or pause', () => {
+  const base = {
+    effectiveDelayLock: true,
+    delayCanvasReady: false,
+    firstScanTimedOut: false,
+    hasAnalysisError: false,
+    liveSyncEnabled: true,
+    hasSnapshotError: false,
+    waitingForScreenShare: false,
+  };
+  assert.equal(shouldShowFirstFrameCurtain(base), true);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, delayCanvasReady: true }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, firstScanTimedOut: true }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, hasAnalysisError: true }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, liveSyncEnabled: false }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, hasSnapshotError: true }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, waitingForScreenShare: true }), false);
+  assert.equal(shouldShowFirstFrameCurtain({ ...base, effectiveDelayLock: false }), false);
 });
 
 

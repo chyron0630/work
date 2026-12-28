@@ -14,6 +14,7 @@ import {
 import { createBaselineViolations } from './src/domain/seedData.js';
 import {
   extractAndParseModelJson,
+  isModelUnavailableError,
   isTransientAiError,
 } from './src/utils/aiResponseParser.js';
 
@@ -150,9 +151,18 @@ async function fetchLatestCameraSnapshot(): Promise<{
 
 let sharedGeminiClient: GoogleGenAI | null = null;
 
+function resolveGeminiApiKey(): string | null {
+  const raw = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  const unquoted = raw.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted || unquoted === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return unquoted;
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     throw new Error('GEMINI_API_KEY_MISSING');
   }
   if (!sharedGeminiClient) {
@@ -174,9 +184,7 @@ export function createApiApp(): Express {
     res.json({
       status: 'ok',
       camera: CAMERA_METADATA,
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-      ),
+      geminiConfigured: Boolean(resolveGeminiApiKey()),
     });
   });
 
@@ -390,6 +398,7 @@ export function createApiApp(): Express {
       let rawText: string | undefined;
       let modelUsed: string = modelCandidates[0];
       let lastErr: unknown = null;
+      let interactionsUnsupported = false;
 
       for (const candidate of modelCandidates) {
         try {
@@ -418,10 +427,47 @@ export function createApiApp(): Express {
           if (rawText) break;
         } catch (err) {
           lastErr = err;
+          if (isModelUnavailableError(err)) {
+            interactionsUnsupported = true;
+            continue;
+          }
           if (!isTransientAiError(err)) {
             throw err;
           }
           await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+
+      // Fallback for external deployments (e.g. Vercel) whose public API key uses standard GA models
+      if (!rawText && (interactionsUnsupported || isModelUnavailableError(lastErr))) {
+        const publicFallbackModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
+        for (const fallbackModel of publicFallbackModels) {
+          try {
+            const genResp = await ai.models.generateContent({
+              model: fallbackModel,
+              contents: [
+                {
+                  inlineData: {
+                    mimeType: resolvedMime,
+                    data: cleanBase64,
+                  },
+                },
+                isFastMode ? '辨識' : '辨識此影格人車數、目標框與違規。',
+              ],
+              config: {
+                systemInstruction,
+                responseMimeType: 'application/json',
+              },
+            });
+            rawText = genResp.text?.trim();
+            modelUsed = fallbackModel;
+            if (rawText) break;
+          } catch (fbErr) {
+            lastErr = fbErr;
+            if (!isModelUnavailableError(fbErr) && !isTransientAiError(fbErr)) {
+              throw fbErr;
+            }
+          }
         }
       }
 
@@ -435,41 +481,63 @@ export function createApiApp(): Express {
         compact = extractAndParseModelJson(rawText);
       } catch {
         let retryParsed: ReturnType<typeof extractAndParseModelJson> | null = null;
-        for (const candidate of [modelUsed, ...modelCandidates.filter((m) => m !== modelUsed)]) {
+        if (interactionsUnsupported) {
           try {
-            const retryInteraction = await ai.interactions.create({
-              model: candidate,
-              system_instruction: structuredSystemInstruction,
-              input: [
-                {
-                  type: 'image',
-                  mime_type: resolvedMime,
-                  data: cleanBase64,
-                },
-                {
-                  type: 'text',
-                  text: '辨識此影格人車數、目標框與違規。',
-                },
+            const retryResp = await ai.models.generateContent({
+              model: modelUsed,
+              contents: [
+                { inlineData: { mimeType: resolvedMime, data: cleanBase64 } },
+                '辨識此影格人車數、目標框與違規。',
               ],
-              generation_config: {
-                thinking_level: 'minimal',
-              },
-              store: false,
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: compactSchema,
+              config: {
+                systemInstruction: structuredSystemInstruction,
+                responseMimeType: 'application/json',
               },
             });
-            const retryText = retryInteraction.output_text?.trim();
+            const retryText = retryResp.text?.trim();
             if (retryText) {
               retryParsed = extractAndParseModelJson(retryText);
-              modelUsed = candidate;
-              break;
             }
-          } catch (retryErr) {
-            if (!isTransientAiError(retryErr)) {
-              break;
+          } catch {
+            // Handled below
+          }
+        } else {
+          for (const candidate of [modelUsed, ...modelCandidates.filter((m) => m !== modelUsed)]) {
+            try {
+              const retryInteraction = await ai.interactions.create({
+                model: candidate,
+                system_instruction: structuredSystemInstruction,
+                input: [
+                  {
+                    type: 'image',
+                    mime_type: resolvedMime,
+                    data: cleanBase64,
+                  },
+                  {
+                    type: 'text',
+                    text: '辨識此影格人車數、目標框與違規。',
+                  },
+                ],
+                generation_config: {
+                  thinking_level: 'minimal',
+                },
+                store: false,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: compactSchema,
+                },
+              });
+              const retryText = retryInteraction.output_text?.trim();
+              if (retryText) {
+                retryParsed = extractAndParseModelJson(retryText);
+                modelUsed = candidate;
+                break;
+              }
+            } catch (retryErr) {
+              if (!isTransientAiError(retryErr) && !isModelUnavailableError(retryErr)) {
+                break;
+              }
             }
           }
         }
