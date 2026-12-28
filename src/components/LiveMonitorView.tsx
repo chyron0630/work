@@ -5,6 +5,7 @@ import {
   BellOff,
   Camera,
   Check,
+  Crosshair,
   ExternalLink,
   Eye,
   Loader2,
@@ -43,10 +44,141 @@ import {
   formatUpstreamFreshness,
   getCaptureParamsForMode,
   HlsConnectionStage,
+  isCanvasSecurityError,
   isDuplicateLiveViolation,
   LiveFeedMode,
+  shouldAutoRetryHlsFromFallback,
+  shouldForceHlsReconnect,
   shouldRecoverStalledVideo,
+  shouldUseCommitCanvas,
 } from '../utils/liveSyncState';
+import {
+  advanceCommittedPlayhead,
+  assignTrackIds,
+  CommittedPlayheadState,
+  createCarryForwardKeyframe,
+  extractLumaGrid,
+  interpolateKeyframes,
+  LumaFrameMeta,
+  SyncedAiKeyframe,
+  trackBoxByBlockMatching,
+  TrackedBox,
+} from '../utils/frameSyncTracker';
+
+function cloneSourceToCanvas(
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+  maxWidth: number = 960
+): HTMLCanvasElement | null {
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLImageElement
+      ? source.naturalWidth
+      : source.width;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLImageElement
+      ? source.naturalHeight
+      : source.height;
+  if (!srcW || !srcH) return null;
+  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+  const cw = Math.max(320, Math.round(srcW * scale));
+  const ch = Math.max(180, Math.round(srcH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  try {
+    ctx.drawImage(source, 0, 0, cw, ch);
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+function loadCanvasFromImageUrl(
+  url: string,
+  maxWidth: number = 960
+): Promise<HTMLCanvasElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      resolve(cloneSourceToCanvas(img, maxWidth));
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+interface BufferedVideoFrame extends LumaFrameMeta {
+  canvas: HTMLCanvasElement;
+}
+
+const LUMA_W = 160;
+const LUMA_H = 90;
+
+function drawTrackedBoxesOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  boxes: TrackedBox[]
+): void {
+  if (boxes.length === 0) return;
+  const fontSize = Math.max(12, Math.round(width * 0.0145));
+  const tagH = Math.round(fontSize * 1.65);
+
+  for (const box of boxes) {
+    const x = Math.round((Math.max(0, Math.min(990, box.xmin)) / 1000) * width);
+    const y = Math.round((Math.max(0, Math.min(990, box.ymin)) / 1000) * height);
+    const x2 = Math.round((Math.max(0, Math.min(1000, box.xmax)) / 1000) * width);
+    const y2 = Math.round((Math.max(0, Math.min(1000, box.ymax)) / 1000) * height);
+    const bw = Math.max(18, x2 - x);
+    const bh = Math.max(18, y2 - y);
+
+    ctx.fillStyle = box.isViolation ? 'rgba(220, 38, 38, 0.16)' : 'rgba(56, 189, 248, 0.08)';
+    ctx.fillRect(x, y, bw, bh);
+
+    ctx.strokeStyle = box.isViolation ? '#dc2626' : '#38bdf8';
+    ctx.lineWidth = box.isViolation ? 3 : 2;
+    ctx.strokeRect(x, y, bw, bh);
+
+    // Crisp corner ticks for precision tracking visibility
+    const corner = Math.min(12, Math.round(Math.min(bw, bh) * 0.25));
+    ctx.lineWidth = box.isViolation ? 4 : 3;
+    ctx.beginPath();
+    ctx.moveTo(x, y + corner);
+    ctx.lineTo(x, y);
+    ctx.lineTo(x + corner, y);
+    ctx.moveTo(x + bw - corner, y);
+    ctx.lineTo(x + bw, y);
+    ctx.lineTo(x + bw, y + corner);
+    ctx.moveTo(x, y + bh - corner);
+    ctx.lineTo(x, y + bh);
+    ctx.lineTo(x + corner, y + bh);
+    ctx.moveTo(x + bw - corner, y + bh);
+    ctx.lineTo(x + bw, y + bh);
+    ctx.lineTo(x + bw, y + bh - corner);
+    ctx.stroke();
+
+    const labelText = box.lawCode
+      ? `${box.lawCode} ${box.label}`
+      : `#${box.trackId} ${box.label}`;
+    ctx.font = `600 ${fontSize}px "Noto Sans TC", "JetBrains Mono", sans-serif`;
+    const textW = ctx.measureText(labelText).width;
+    const tagW = Math.ceil(textW + 12);
+    const tagX = Math.max(0, Math.min(width - tagW, x));
+    const tagY = y >= tagH + 2 ? y - tagH : y + 2;
+
+    ctx.fillStyle = box.isViolation ? 'rgba(185, 28, 28, 0.94)' : 'rgba(15, 23, 42, 0.88)';
+    ctx.fillRect(tagX, tagY, tagW, tagH);
+    ctx.fillStyle = box.isViolation ? '#ffffff' : '#bae6fd';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(labelText, tagX + 6, tagY + tagH / 2);
+  }
+}
 
 interface AiAnalysisResponse {
   analyzedAt: string;
@@ -130,10 +262,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [uploadedMediaUrl, setUploadedMediaUrl] = useState<string | null>(null);
   const [uploadedMediaType, setUploadedMediaType] = useState<'image' | 'video' | null>(null);
 
-  // Real-time synchronized recognition state
+  // Real-time synchronized recognition & strict commit-before-display state
   const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
+  const [delayLockEnabled, setDelayLockEnabled] = useState(true);
+  const [canvasTainted, setCanvasTainted] = useState(false);
+  const [delayCanvasReady, setDelayCanvasReady] = useState(false);
+  const [activeDelayReadoutMs, setActiveDelayReadoutMs] = useState<number>(0);
+  const [bufferAheadReadoutMs, setBufferAheadReadoutMs] = useState<number>(0);
+  const [syncStage, setSyncStage] = useState<
+    | 'awaiting-first-ai'
+    | 'committed-playing'
+    | 'optical-coast'
+    | 'committed-hold'
+    | 'committed-frame'
+    | 'live-raw'
+  >('awaiting-first-ai');
+  const [committedSeq, setCommittedSeq] = useState<number>(0);
+  const [trackingModeLabel, setTrackingModeLabel] = useState<string>('等待首幀辨識完成');
+  const [trackedObjectCount, setTrackedObjectCount] = useState<number>(0);
   const [speedMode, setSpeedMode] = useState<AnalysisSpeedMode>('fast');
-  const [syncIntervalSec, setSyncIntervalSec] = useState<number>(3);
+  const [syncIntervalSec, setSyncIntervalSec] = useState<number>(2);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [syncedFramesCount, setSyncedFramesCount] = useState(0);
   const [skippedFramesCount, setSkippedFramesCount] = useState(0);
@@ -157,6 +305,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const delayDisplayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -164,12 +313,65 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const uploadVideoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
+  const hadSuccessfulHlsRef = useRef(false);
   const snapshotBlobUrlRef = useRef<string | null>(null);
   const snapshotFetchInFlightRef = useRef(false);
   const snapshotLoadedRef = useRef(false);
   const inFlightRef = useRef(false);
+  const consecutiveErrorsRef = useRef(0);
   const recentLawAlertRef = useRef<Record<string, number>>({});
   const lastFrameSignatureRef = useRef<number[] | null>(null);
+  const lastLatencyMsRef = useRef<number | null>(null);
+  const lastPlayAttemptMsRef = useRef<number>(0);
+
+  // Frame-synchronized ring buffer & optical box tracking refs (never triggers 60Hz React re-renders)
+  const frameBufferRef = useRef<BufferedVideoFrame[]>([]);
+  const keyframesRef = useRef<SyncedAiKeyframe[]>([]);
+  const frameSeqRef = useRef<number>(0);
+  const bufferEpochRef = useRef<number>(0);
+  const lastSampledVideoTimeRef = useRef<number>(-1);
+  const lastDisplayedFrameRef = useRef<BufferedVideoFrame | null>(null);
+  const committedPlayheadRef = useRef<CommittedPlayheadState>({ playheadMs: null, epoch: null });
+  const lastCommittedStaticCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastStaticBoxesRef = useRef<TrackedBox[]>([]);
+  const nextTrackIdRef = useRef<number>(1);
+  const opticalTrackCacheRef = useRef<Map<string, TrackedBox[]>>(new Map());
+  const lastSyncedUiKeyframeSeqRef = useRef<number>(-1);
+  const lumaScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const syncedFramesCountRef = useRef<number>(0);
+  syncedFramesCountRef.current = syncedFramesCount;
+  const delayCanvasReadyRef = useRef<boolean>(false);
+  delayCanvasReadyRef.current = delayCanvasReady;
+  const liveSyncEnabledRef = useRef<boolean>(liveSyncEnabled);
+  liveSyncEnabledRef.current = liveSyncEnabled;
+
+  // Atomically paints an already-analyzed static frame + its exact AI boxes onto the unified display canvas
+  const commitStaticFrameToCanvas = useCallback(
+    (frameCanvas: HTMLCanvasElement, boxes: TrackedBox[]) => {
+      const displayCanvas = delayDisplayCanvasRef.current;
+      if (!displayCanvas) return;
+      if (
+        displayCanvas.width !== frameCanvas.width ||
+        displayCanvas.height !== frameCanvas.height
+      ) {
+        displayCanvas.width = frameCanvas.width;
+        displayCanvas.height = frameCanvas.height;
+      }
+      const ctx = displayCanvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(frameCanvas, 0, 0, displayCanvas.width, displayCanvas.height);
+      drawTrackedBoxesOnCanvas(ctx, displayCanvas.width, displayCanvas.height, boxes);
+      lastCommittedStaticCanvasRef.current = frameCanvas;
+      lastStaticBoxesRef.current = boxes;
+      setDelayCanvasReady(true);
+      setSyncStage('committed-frame');
+      setTrackingModeLabel('辨識完畢同步釋出');
+      setTrackedObjectCount(boxes.length);
+      setBufferAheadReadoutMs(0);
+      setCommittedSeq((s) => s + 1);
+    },
+    []
+  );
 
   // Real-time 1-second control-room clock
   useEffect(() => {
@@ -309,14 +511,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       if (Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
-          liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 6,
-          maxBufferLength: 10,
+          // Traditional 2–4s CCTV .ts segments stall less with standard live sync buffer than LL-HLS mode
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 8,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 30,
+          backBufferLength: 10,
+          maxStarvationDelay: 4,
           manifestLoadingTimeOut: Math.max(3500, timeoutMs - 1500),
           manifestLoadingMaxRetry: stage === 'trying-direct' ? 1 : 0,
           fragLoadingTimeOut: 9000,
-          fragLoadingMaxRetry: 3,
+          fragLoadingMaxRetry: 4,
         });
         hlsInstanceRef.current = hls;
         hls.loadSource(url);
@@ -324,13 +530,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (cancelled) return;
           connected = true;
+          hadSuccessfulHlsRef.current = true;
           if (activeTimeout) window.clearTimeout(activeTimeout);
           setHlsStage(stage === 'trying-direct' ? 'playing-direct' : 'playing-proxy');
           videoEl.play().catch(() => {});
         });
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          // Reset error counter whenever segments keep arriving cleanly
+          recoveryAttempts = 0;
+        });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!data.fatal || cancelled) return;
-          if (connected && recoveryAttempts < 2) {
+          if (connected && recoveryAttempts < 4) {
             recoveryAttempts += 1;
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               hls.recoverMediaError();
@@ -348,6 +559,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         videoEl.onloadedmetadata = () => {
           if (cancelled) return;
           connected = true;
+          hadSuccessfulHlsRef.current = true;
           if (activeTimeout) window.clearTimeout(activeTimeout);
           setHlsStage(stage === 'trying-direct' ? 'playing-direct' : 'playing-proxy');
           videoEl.play().catch(() => {});
@@ -360,15 +572,33 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       }
     };
 
-    // Step 1: Direct browser HLS (8.5s) -> Step 2: Server proxy (3.8s) -> Step 3: Snapshot fallback
+    // Step 1: Direct browser HLS (8.5s) -> Step 2: Check server proxy reachability (HTTP 200) -> Step 3: Snapshot fallback
     attachHlsUrl(CAMERA_METADATA.hlsUrl, 'trying-direct', 8500, () => {
-      attachHlsUrl('/api/cam/hls/live.m3u8', 'trying-proxy', 3800, () => {
-        if (!cancelled) {
-          cleanupHls();
-          setHlsSnapshotReady(false);
-          setHlsStage('fallback-snapshot');
-        }
-      });
+      if (cancelled) return;
+      cleanupHls();
+      fetch('/api/cam/hls/status', { cache: 'no-store' })
+        .then((resp) => (resp.ok ? resp.json() : { available: false }))
+        .then((status: { available?: boolean }) => {
+          if (cancelled) return;
+          if (status.available) {
+            attachHlsUrl('/api/cam/hls/live.m3u8', 'trying-proxy', 3800, () => {
+              if (!cancelled) {
+                cleanupHls();
+                setHlsSnapshotReady(false);
+                setHlsStage('fallback-snapshot');
+              }
+            });
+          } else {
+            setHlsSnapshotReady(false);
+            setHlsStage('fallback-snapshot');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setHlsSnapshotReady(false);
+            setHlsStage('fallback-snapshot');
+          }
+        });
     });
 
     return () => {
@@ -377,22 +607,35 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     };
   }, [usesHlsTransport, hlsRetryNonce]);
 
-  // Anti-freeze HLS playback watchdog: automatically jumps back to live edge if video stops advancing
+  // Anti-freeze HLS playback watchdog: recovers live-edge stalls and rebuilds HLS if wedged
   useEffect(() => {
     if (!isHlsLivePlaying) return;
     let prevTime = videoRef.current?.currentTime ?? 0;
     let stalledTicks = 0;
+    let consecutiveRecoveries = 0;
 
     const watchdog = window.setInterval(() => {
+      if (document.hidden) return;
       const videoEl = videoRef.current;
       const hls = hlsInstanceRef.current;
       if (!videoEl) return;
 
-      const check = shouldRecoverStalledVideo(prevTime, videoEl.currentTime, stalledTicks, 3);
+      const check = shouldRecoverStalledVideo(prevTime, videoEl.currentTime, stalledTicks, 2);
       prevTime = videoEl.currentTime;
       stalledTicks = check.nextStalledTicks;
 
+      if (!check.shouldRecover && check.nextStalledTicks === 0) {
+        consecutiveRecoveries = 0;
+        return;
+      }
+
       if (check.shouldRecover) {
+        consecutiveRecoveries += 1;
+        if (shouldForceHlsReconnect(consecutiveRecoveries, 3)) {
+          consecutiveRecoveries = 0;
+          setHlsRetryNonce((n) => n + 1);
+          return;
+        }
         if (hls) {
           const livePos = hls.liveSyncPosition;
           if (typeof livePos === 'number' && Number.isFinite(livePos) && livePos > 0) {
@@ -406,14 +649,58 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         }
         videoEl.play().catch(() => {});
       }
-    }, 2500);
+    }, 2000);
 
-    return () => window.clearInterval(watchdog);
+    const handleVisibility = () => {
+      if (!document.hidden && videoRef.current) {
+        const hls = hlsInstanceRef.current;
+        if (hls && typeof hls.liveSyncPosition === 'number' && hls.liveSyncPosition > 0) {
+          try {
+            if (Math.abs(videoRef.current.currentTime - hls.liveSyncPosition) > 8) {
+              videoRef.current.currentTime = hls.liveSyncPosition;
+            }
+          } catch {
+            // Ignore seek errors
+          }
+        }
+        videoRef.current.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.clearInterval(watchdog);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [isHlsLivePlaying]);
 
-  // True 1-FPS Live Frame Sampler for "高頻即時畫面" mode when HLS is connected (never stuck on 5-min static poster)
+  // If live HLS previously succeeded in this browser session and dropped to snapshot fallback, auto-reconnect
   useEffect(() => {
-    if (feedMode !== 'snapshot' || !isHlsLivePlaying) {
+    if (!usesHlsTransport || !shouldAutoRetryHlsFromFallback(hadSuccessfulHlsRef.current, hlsStage)) {
+      return;
+    }
+    const retryTimer = window.setTimeout(() => {
+      setHlsRetryNonce((n) => n + 1);
+    }, 8000);
+    return () => window.clearTimeout(retryTimer);
+  }, [usesHlsTransport, hlsStage]);
+
+  // Reset cross-origin canvas taint flag whenever the active feed or HLS stage switches
+  useEffect(() => {
+    setCanvasTainted(false);
+  }, [feedMode, hlsStage]);
+
+  // True 1-FPS Live Frame Sampler for "高頻即時畫面" mode when delay-lock is turned off
+  const hasActiveMovingVideo =
+    isHlsLivePlaying ||
+    (feedMode === 'screen' && screenStreamActive) ||
+    (feedMode === 'upload' && uploadedMediaType === 'video' && Boolean(uploadedMediaUrl));
+
+  const effectiveDelayLock = shouldUseCommitCanvas(delayLockEnabled, canvasTainted);
+  const useDelayLockCanvas = effectiveDelayLock && hasActiveMovingVideo;
+
+  useEffect(() => {
+    if (feedMode !== 'snapshot' || !isHlsLivePlaying || useDelayLockCanvas) {
       setHlsSnapshotReady(false);
       return;
     }
@@ -441,22 +728,344 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     drawLatestFrame();
     const sampler = window.setInterval(drawLatestFrame, 1000);
     return () => window.clearInterval(sampler);
-  }, [feedMode, isHlsLivePlaying]);
+  }, [feedMode, isHlsLivePlaying, useDelayLockCanvas]);
 
-  // Cleanup screen capture, snapshot blob, and uploaded blob URLs on unmount
+  // Strict Commit-Before-Display Video Pipeline:
+  // Captures video backstage at 10 FPS (18s depth) and ONLY releases frames <= latestCompletedAiKeyframe.timestampMs
+  useEffect(() => {
+    if (!effectiveDelayLock) {
+      frameBufferRef.current = [];
+      keyframesRef.current = [];
+      opticalTrackCacheRef.current.clear();
+      committedPlayheadRef.current = { playheadMs: null, epoch: null };
+      lastSyncedUiKeyframeSeqRef.current = -1;
+      setDelayCanvasReady(false);
+      setSyncStage('live-raw');
+      setTrackingModeLabel(
+        delayLockEnabled && canvasTainted ? '跨網域直連覆蓋層' : '即時原始畫面'
+      );
+      return;
+    }
+
+    if (!useDelayLockCanvas) {
+      frameBufferRef.current = [];
+      keyframesRef.current = [];
+      opticalTrackCacheRef.current.clear();
+      committedPlayheadRef.current = { playheadMs: null, epoch: null };
+      lastSyncedUiKeyframeSeqRef.current = -1;
+      // Preserve any already-committed static canvas frame without flashing black
+      if (!lastCommittedStaticCanvasRef.current) {
+        setDelayCanvasReady(false);
+        setSyncStage('awaiting-first-ai');
+        setTrackingModeLabel('等待首幀辨識完成');
+      }
+      return;
+    }
+
+    // Reset ring buffer cleanly whenever active video stream switches
+    frameBufferRef.current = [];
+    keyframesRef.current = [];
+    opticalTrackCacheRef.current.clear();
+    committedPlayheadRef.current = { playheadMs: null, epoch: null };
+    lastSyncedUiKeyframeSeqRef.current = -1;
+    lastSampledVideoTimeRef.current = -1;
+    lastDisplayedFrameRef.current = null;
+    bufferEpochRef.current += 1;
+    // Keep any previous committed canvas visible while awaiting first video keyframe unless uploaded media changed
+    if (feedMode === 'upload') {
+      lastCommittedStaticCanvasRef.current = null;
+      setDelayCanvasReady(false);
+      setSyncStage('awaiting-first-ai');
+      setTrackingModeLabel('等待首幀辨識完成');
+    }
+
+    const getSourceVideo = (): HTMLVideoElement | null => {
+      if (feedMode === 'screen' && screenStreamActive) return screenVideoRef.current;
+      if (feedMode === 'upload' && uploadedMediaType === 'video') return uploadVideoRef.current;
+      if (usesHlsTransport && isHlsLivePlaying) return videoRef.current;
+      return null;
+    };
+
+    if (!lumaScratchCanvasRef.current) {
+      const sc = document.createElement('canvas');
+      sc.width = LUMA_W;
+      sc.height = LUMA_H;
+      lumaScratchCanvasRef.current = sc;
+    }
+
+    // 1) 10-FPS backstage ring buffer sampler (24s cushion so frames never expire before AI commits)
+    const captureTimer = window.setInterval(() => {
+      const videoEl = getSourceVideo();
+      if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+        return;
+      }
+      if (videoEl.paused && !videoEl.ended && feedMode !== 'screen') {
+        const nowResume = Date.now();
+        if (nowResume - lastPlayAttemptMsRef.current > 1500) {
+          lastPlayAttemptMsRef.current = nowResume;
+          videoEl.play().catch(() => {});
+        }
+        return;
+      }
+
+      const maxW = 960;
+      const scale = videoEl.videoWidth > maxW ? maxW / videoEl.videoWidth : 1;
+      const cw = Math.max(320, Math.round(videoEl.videoWidth * scale));
+      const ch = Math.max(180, Math.round(videoEl.videoHeight * scale));
+
+      const frameCanvas = document.createElement('canvas');
+      frameCanvas.width = cw;
+      frameCanvas.height = ch;
+      const fCtx = frameCanvas.getContext('2d');
+      const lumaCanvas = lumaScratchCanvasRef.current;
+      const lCtx = lumaCanvas?.getContext('2d', { willReadFrequently: true });
+      if (!fCtx || !lCtx || !lumaCanvas) return;
+
+      try {
+        // Detect uploaded video loop wrap so tracker never interpolates across scene cuts
+        const currentVideoTime = videoEl.currentTime;
+        if (
+          feedMode === 'upload' &&
+          Number.isFinite(currentVideoTime) &&
+          lastSampledVideoTimeRef.current >= 0 &&
+          currentVideoTime + 0.45 < lastSampledVideoTimeRef.current
+        ) {
+          bufferEpochRef.current += 1;
+          opticalTrackCacheRef.current.clear();
+        }
+        if (Number.isFinite(currentVideoTime)) {
+          lastSampledVideoTimeRef.current = currentVideoTime;
+        }
+
+        fCtx.drawImage(videoEl, 0, 0, cw, ch);
+        lCtx.drawImage(videoEl, 0, 0, LUMA_W, LUMA_H);
+        const rgba = lCtx.getImageData(0, 0, LUMA_W, LUMA_H).data;
+        const luma = extractLumaGrid(rgba, LUMA_W, LUMA_H);
+        const now = Date.now();
+        const nextSeq = ++frameSeqRef.current;
+
+        frameBufferRef.current.push({
+          seq: nextSeq,
+          timestampMs: now,
+          canvas: frameCanvas,
+          lumaWidth: LUMA_W,
+          lumaHeight: LUMA_H,
+          luma,
+          epoch: bufferEpochRef.current,
+        });
+
+        // Keep trailing 24 seconds of backstage video frames (~240 frames max)
+        const cutoff = now - 24_000;
+        while (frameBufferRef.current.length > 2 && frameBufferRef.current[0].timestampMs < cutoff) {
+          frameBufferRef.current.shift();
+        }
+        if (opticalTrackCacheRef.current.size > 480) {
+          opticalTrackCacheRef.current.clear();
+        }
+      } catch (err) {
+        if (isCanvasSecurityError(err)) {
+          // Cross-origin direct HLS cannot be pixel-read into canvas; release live <video> + vector overlay immediately
+          setCanvasTainted(true);
+        }
+      }
+    }, 100);
+
+    // Helper: incrementally propagates k0.boxes to targetFrameSeq (O(1) single-step block match per new frame!)
+    const getForwardTrackedBoxes = (
+      frames: BufferedVideoFrame[],
+      k0: SyncedAiKeyframe,
+      targetSeq: number
+    ): TrackedBox[] => {
+      if (k0.boxes.length === 0 || targetSeq <= k0.frameSeq) {
+        return k0.boxes;
+      }
+      const cache = opticalTrackCacheRef.current;
+      const exactKey = `${k0.frameSeq}->${targetSeq}`;
+      const cached = cache.get(exactKey);
+      if (cached) return cached;
+
+      const startIdx = frames.findIndex((f) => f.seq >= k0.frameSeq);
+      const endIdx = frames.findIndex((f) => f.seq >= targetSeq);
+      if (startIdx < 0 || endIdx <= startIdx) return k0.boxes;
+
+      let boxes = k0.boxes;
+      let cursorIdx = startIdx;
+
+      for (let i = endIdx - 1; i > startIdx; i--) {
+        const hit = cache.get(`${k0.frameSeq}->${frames[i].seq}`);
+        if (hit) {
+          boxes = hit;
+          cursorIdx = i;
+          break;
+        }
+      }
+
+      const startEpoch = frames[startIdx].epoch ?? 0;
+      for (let i = cursorIdx; i < endIdx; i++) {
+        const curr = frames[i];
+        const next = frames[i + 1];
+        if ((curr.epoch ?? 0) !== startEpoch || (next.epoch ?? 0) !== startEpoch) {
+          break;
+        }
+        boxes = boxes.map((b) =>
+          trackBoxByBlockMatching(b, curr.luma, next.luma, curr.lumaWidth, curr.lumaHeight)
+        );
+        cache.set(`${k0.frameSeq}->${next.seq}`, boxes);
+      }
+
+      return boxes;
+    };
+
+    // 2) Strict Commit-Before-Display Playhead Loop (NEVER releases frames past latest completed AI keyframe)
+    let rafId = 0;
+    let lastRafMs = performance.now();
+    let lastHudUpdateMs = 0;
+    let lastPaintedKey = '';
+    let markedReady = false;
+
+    const renderPlayhead = (rafNow: number) => {
+      const dtMs = Math.max(0, Math.min(80, rafNow - lastRafMs));
+      lastRafMs = rafNow;
+
+      const displayCanvas = delayDisplayCanvasRef.current;
+      const frames = frameBufferRef.current;
+      const keyframes = keyframesRef.current;
+
+      if (displayCanvas && frames.length > 0 && keyframes.length > 0) {
+        const step = advanceCommittedPlayhead(
+          committedPlayheadRef.current,
+          frames,
+          keyframes,
+          dtMs,
+          {
+            maxOpticalCoastMs: 8000,
+            allowUnboundedLive: !liveSyncEnabledRef.current,
+          }
+        );
+        committedPlayheadRef.current = step.nextState;
+
+        if (step.frame && step.k0) {
+          const { frame, k0, k1, mode, bufferAheadMs } = step;
+          lastDisplayedFrameRef.current = frame;
+
+          // Skip redundant repaints when holding steady on an already-painted committed keyframe (zero flicker!)
+          const paintKey =
+            mode === 'committed-hold'
+              ? `hold:${frame.seq}:${k0.frameSeq}:${k0.boxes.length}`
+              : mode === 'optical-coast'
+              ? `coast:${frame.seq}:${k0.frameSeq}:${k0.boxes.length}`
+              : `play:${frame.seq}:${Math.round(step.nextState.playheadMs ?? 0)}:${k0.frameSeq}:${k1?.frameSeq ?? 0}`;
+
+          let displayBoxesCount = k0.boxes.length;
+          if (paintKey !== lastPaintedKey) {
+            lastPaintedKey = paintKey;
+            if (
+              displayCanvas.width !== frame.canvas.width ||
+              displayCanvas.height !== frame.canvas.height
+            ) {
+              displayCanvas.width = frame.canvas.width;
+              displayCanvas.height = frame.canvas.height;
+            }
+            const ctx = displayCanvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(frame.canvas, 0, 0, displayCanvas.width, displayCanvas.height);
+
+              let displayBoxes: TrackedBox[];
+              if (mode === 'committed-playing' && k1) {
+                const forward = getForwardTrackedBoxes(frames, k0, frame.seq);
+                displayBoxes = interpolateKeyframes(
+                  k0,
+                  k1,
+                  step.nextState.playheadMs ?? frame.timestampMs,
+                  forward
+                );
+              } else if (mode === 'optical-coast') {
+                displayBoxes = getForwardTrackedBoxes(frames, k0, frame.seq);
+              } else {
+                displayBoxes = k0.boxes;
+              }
+              displayBoxesCount = displayBoxes.length;
+              drawTrackedBoxesOnCanvas(ctx, displayCanvas.width, displayCanvas.height, displayBoxes);
+            }
+          }
+
+          if (!markedReady) {
+            markedReady = true;
+            setDelayCanvasReady(true);
+            setCommittedSeq((s) => s + 1);
+          }
+
+          // Sync KPI numbers cleanly ONLY when the committed playhead enters a new verified AI keyframe
+          if (k0.frameSeq !== lastSyncedUiKeyframeSeqRef.current) {
+            lastSyncedUiKeyframeSeqRef.current = k0.frameSeq;
+            setLiveCounts(k0.counts);
+            setTrafficLightState(k0.trafficLightState);
+            setSceneSummary(k0.sceneSummary);
+            setCommittedSeq((s) => s + 1);
+          }
+
+          const now = Date.now();
+          if (now - lastHudUpdateMs >= 400) {
+            lastHudUpdateMs = now;
+            setActiveDelayReadoutMs(Math.max(0, Math.round(now - frame.timestampMs)));
+            setBufferAheadReadoutMs(Math.round(bufferAheadMs));
+            setTrackedObjectCount(displayBoxesCount);
+            setSyncStage(mode);
+            setTrackingModeLabel(
+              mode === 'committed-playing'
+                ? '辨識完畢平滑播放'
+                : mode === 'optical-coast'
+                ? liveSyncEnabledRef.current
+                  ? '光流追蹤順暢續播'
+                  : '畫面續播（AI 已暫停）'
+                : '鎖定已辨識影格'
+            );
+          }
+        }
+      }
+
+      rafId = window.requestAnimationFrame(renderPlayhead);
+    };
+
+    rafId = window.requestAnimationFrame(renderPlayhead);
+
+    return () => {
+      window.clearInterval(captureTimer);
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    canvasTainted,
+    delayLockEnabled,
+    effectiveDelayLock,
+    useDelayLockCanvas,
+    feedMode,
+    screenStreamActive,
+    uploadedMediaType,
+    uploadedMediaUrl,
+    usesHlsTransport,
+    isHlsLivePlaying,
+  ]);
+
+  // Revoke previous uploaded object URL cleanly when replaced or unmounted
+  useEffect(() => {
+    return () => {
+      if (uploadedMediaUrl) {
+        URL.revokeObjectURL(uploadedMediaUrl);
+      }
+    };
+  }, [uploadedMediaUrl]);
+
+  // Cleanup screen capture and snapshot blob URL strictly on unmount
   useEffect(() => {
     return () => {
       if (screenStreamRef.current) {
         screenStreamRef.current.getTracks().forEach((t) => t.stop());
       }
-      if (uploadedMediaUrl) {
-        URL.revokeObjectURL(uploadedMediaUrl);
-      }
       if (snapshotBlobUrlRef.current) {
         URL.revokeObjectURL(snapshotBlobUrlRef.current);
       }
     };
-  }, [uploadedMediaUrl]);
+  }, []);
 
   const stopScreenCapture = useCallback(() => {
     if (screenStreamRef.current) {
@@ -547,31 +1156,60 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         let resolvedOrigin = sourceLabel;
         const captureParams = getCaptureParamsForMode(speedMode);
 
-        if (sourceEl) {
+        // When moving video commit-before-display is active, anchor Gemini to the newest backstage ring-buffer frame
+        const bufferedSnapshot =
+          useDelayLockCanvas && frameBufferRef.current.length > 0
+            ? frameBufferRef.current[frameBufferRef.current.length - 1]
+            : null;
+        // For static/snapshot commit-before-display, freeze an exact offscreen canvas BEFORE calling Gemini
+        // so the displayed frame and its bounding boxes are guaranteed pixel-identical and released atomically!
+        const capturedStaticCanvas =
+          !bufferedSnapshot && effectiveDelayLock && sourceEl
+            ? cloneSourceToCanvas(sourceEl, 960)
+            : null;
+        const captureTarget: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | null =
+          bufferedSnapshot ? bufferedSnapshot.canvas : capturedStaticCanvas || sourceEl;
+
+        if (captureTarget) {
           // Fast <1ms frame-change gate skips redundant API calls when live frame is pixel-identical
-          if (!manualTrigger && syncedFramesCount > 0) {
-            const sig = computeQuickFrameSignature(sourceEl);
+          const canSkipIdentical =
+            !manualTrigger &&
+            syncedFramesCountRef.current > 0 &&
+            (!effectiveDelayLock || delayCanvasReadyRef.current);
+          if (canSkipIdentical) {
+            const sig = computeQuickFrameSignature(captureTarget);
             if (sig) {
               const delta = computeFrameSignatureDelta(lastFrameSignatureRef.current, sig);
               if (delta < 1.2) {
+                // Carry forward the latest keyframe timestamp onto this unchanged moving-video frame
+                // so skipping redundant Gemini API calls never pauses or starves the committed playhead!
+                if (bufferedSnapshot && keyframesRef.current.length > 0) {
+                  const prevKf = keyframesRef.current[keyframesRef.current.length - 1];
+                  if (bufferedSnapshot.seq > prevKf.frameSeq) {
+                    keyframesRef.current.push(createCarryForwardKeyframe(prevKf, bufferedSnapshot));
+                  }
+                }
                 setSkippedFramesCount((c) => c + 1);
                 return;
               }
               lastFrameSignatureRef.current = sig;
             }
           } else {
-            const sig = computeQuickFrameSignature(sourceEl);
+            const sig = computeQuickFrameSignature(captureTarget);
             if (sig) lastFrameSignatureRef.current = sig;
           }
 
           try {
             imageBase64 = captureRawFrameBase64(
-              sourceEl,
+              captureTarget,
               captureParams.maxWidth,
               captureParams.quality
             );
-          } catch {
-            // Cross-origin direct HLS cannot be read by canvas; server fetches latest NWT0582 frame seamlessly
+          } catch (err) {
+            // Cross-origin direct HLS cannot be read by canvas; release live <video> + vector overlay and let server fetch NWT0582 frame
+            if (isCanvasSecurityError(err) && sourceEl === videoRef.current && hlsStage === 'playing-direct') {
+              setCanvasTainted(true);
+            }
             imageBase64 = undefined;
             resolvedOrigin = 'NWT0582 直播同步（伺服器擷取影格）';
           }
@@ -579,24 +1217,42 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
         setCaptureOriginLabel(resolvedOrigin);
 
-        const response = await fetch('/api/analyze-frame', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64,
-            mimeType: 'image/jpeg',
-            enabledLawCodes,
-            mode: speedMode,
-          }),
-        });
-
-        const data = (await response.json()) as AiAnalysisResponse & { error?: string };
-        if (!response.ok) {
-          throw new Error(data.error || `辨識請求失敗 (HTTP ${response.status})`);
+        const reqController = new AbortController();
+        const reqTimeout = window.setTimeout(() => reqController.abort(), 18_000);
+        let response: Response;
+        let rawBody = '';
+        try {
+          response = await fetch('/api/analyze-frame', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: reqController.signal,
+            body: JSON.stringify({
+              imageBase64,
+              mimeType: 'image/jpeg',
+              enabledLawCodes,
+              mode: speedMode,
+            }),
+          });
+          rawBody = await response.text();
+        } finally {
+          window.clearTimeout(reqTimeout);
         }
 
+        let data: (AiAnalysisResponse & { error?: string }) | null = null;
+        try {
+          data = JSON.parse(rawBody) as AiAnalysisResponse & { error?: string };
+        } catch {
+          data = null;
+        }
+        if (!response.ok || !data || !data.result) {
+          throw new Error(data?.error || `辨識服務暫時忙碌 (HTTP ${response.status})，系統將自動重試`);
+        }
+
+        consecutiveErrorsRef.current = 0;
         setAnalysisError(null);
+        const measuredLatency = typeof data.latencyMs === 'number' ? data.latencyMs : 1500;
         if (typeof data.latencyMs === 'number') {
+          lastLatencyMsRef.current = data.latencyMs;
           setLastLatencyMs(data.latencyMs);
         }
         setSyncedFramesCount((c) => c + 1);
@@ -609,12 +1265,79 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           violations: detectedList,
         } = data.result;
 
-        setLiveCounts(counts);
-        setTrafficLightState(light);
-        setSceneSummary(summary);
-        setOverlayBoxes(Array.isArray(objects) ? objects : []);
+        const rawObjects = Array.isArray(objects) ? objects : [];
         const scanTs = formatTaiwanTimestamp();
         setLastScanTime(scanTs);
+
+        if (bufferedSnapshot) {
+          // Attach AI detections directly to the exact captured ring-buffer frame for zero-drift committed playback
+          const prevKf = keyframesRef.current[keyframesRef.current.length - 1];
+          const sameEpochPrevBoxes =
+            prevKf && (prevKf.epoch ?? 0) === (bufferedSnapshot.epoch ?? 0) ? prevKf.boxes : [];
+          const { boxes: trackedBoxes, nextTrackId } = assignTrackIds(
+            sameEpochPrevBoxes,
+            rawObjects,
+            nextTrackIdRef.current
+          );
+          nextTrackIdRef.current = nextTrackId;
+
+          const newKeyframe: SyncedAiKeyframe = {
+            frameSeq: bufferedSnapshot.seq,
+            timestampMs: bufferedSnapshot.timestampMs,
+            boxes: trackedBoxes,
+            counts,
+            trafficLightState: light,
+            sceneSummary: summary,
+            latencyMs: measuredLatency,
+            epoch: bufferedSnapshot.epoch ?? 0,
+          };
+
+          keyframesRef.current.push(newKeyframe);
+          const kfCutoff = Date.now() - 28_000;
+          while (
+            keyframesRef.current.length > 2 &&
+            keyframesRef.current[0].timestampMs < kfCutoff
+          ) {
+            keyframesRef.current.shift();
+          }
+
+          if (lastSyncedUiKeyframeSeqRef.current < 0) {
+            setLiveCounts(counts);
+            setTrafficLightState(light);
+            setSceneSummary(summary);
+          }
+          setOverlayBoxes(trackedBoxes);
+        } else if (effectiveDelayLock) {
+          const { boxes: trackedBoxes, nextTrackId } = assignTrackIds(
+            lastStaticBoxesRef.current,
+            rawObjects,
+            nextTrackIdRef.current
+          );
+          nextTrackIdRef.current = nextTrackId;
+          let commitTarget =
+            capturedStaticCanvas ||
+            (sourceEl ? cloneSourceToCanvas(sourceEl, 960) : null) ||
+            (imgRef.current ? cloneSourceToCanvas(imgRef.current, 960) : null);
+          // Resolve early first-scan race where Gemini finishes before the fallback <img> finishes decoding
+          if (!commitTarget && feedMode !== 'screen' && feedMode !== 'upload') {
+            commitTarget = await loadCanvasFromImageUrl(
+              snapshotUrl || `/api/cam/snapshot?t=${Date.now()}`,
+              960
+            );
+          }
+          if (commitTarget) {
+            commitStaticFrameToCanvas(commitTarget, trackedBoxes);
+          }
+          setLiveCounts(counts);
+          setTrafficLightState(light);
+          setSceneSummary(summary);
+          setOverlayBoxes(trackedBoxes);
+        } else {
+          setLiveCounts(counts);
+          setTrafficLightState(light);
+          setSceneSummary(summary);
+          setOverlayBoxes(rawObjects);
+        }
 
         const validViolations = Array.isArray(detectedList) ? detectedList : [];
         let archivedCount = 0;
@@ -624,7 +1347,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           const v = validViolations[i];
           const law = findLawByCode(v.lawCode) ?? TAIWAN_TRAFFIC_LAWS[0];
 
-          // Deduplicate repeated alerts for the same violation type during continuous 3s/5s live sync
+          // Deduplicate repeated alerts for the same violation type during continuous live sync
           if (
             !manualTrigger &&
             isDuplicateLiveViolation(law.code, recentLawAlertRef.current, nowMs, 25000)
@@ -646,13 +1369,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           };
 
           const mergedBoxes: BoundingBox[] = [
-            ...(Array.isArray(objects) ? objects.filter((o) => !o.isViolation).slice(0, 6) : []),
+            ...rawObjects.filter((o) => !o.isViolation).slice(0, 6),
             vBox,
           ];
 
           let annotatedDataUrl = '';
           const fallbackImg = imgRef.current;
-          const drawTarget = sourceEl || fallbackImg;
+          // Use the exact captured frame canvas so violation boxes match the vehicle pixel-for-pixel!
+          const drawTarget =
+            bufferedSnapshot?.canvas || capturedStaticCanvas || sourceEl || fallbackImg;
           if (drawTarget) {
             try {
               annotatedDataUrl = renderAnnotatedEvidenceDataUrl({
@@ -663,7 +1388,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 reason: v.reason,
               });
             } catch {
-              // If direct HLS video is cross-origin tainted, annotate from our CORS-clean snapshot ref
               if (fallbackImg && fallbackImg.complete && fallbackImg.naturalWidth > 0) {
                 try {
                   annotatedDataUrl = renderAnnotatedEvidenceDataUrl({
@@ -711,26 +1435,39 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
         onRecordFlowScan(counts, archivedCount);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'AI 影像辨識失敗';
-        setAnalysisError(message);
+        consecutiveErrorsRef.current += 1;
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const message = isAbort
+          ? 'AI 辨識回應逾時，系統將自動重試下一個影格。'
+          : err instanceof Error
+          ? err.message
+          : 'AI 影像辨識暫時失敗';
+        if (manualTrigger || consecutiveErrorsRef.current >= 3) {
+          setAnalysisError(message);
+        }
       } finally {
         inFlightRef.current = false;
         setIsAnalyzing(false);
       }
     },
     [
+      commitStaticFrameToCanvas,
+      effectiveDelayLock,
       enabledLawCodes,
       feedMode,
       getActiveVisualSource,
+      hlsStage,
       onNewViolation,
       onRecordFlowScan,
+      snapshotUrl,
       soundEnabled,
       speedMode,
-      syncedFramesCount,
+      useDelayLockCanvas,
     ]
   );
 
   // Continuous non-overlapping synchronized live recognition scheduler
+  // Measures elapsed inference time so keyframe cadence keeps the committed playback cushion full
   const runAiAnalysisRef = useRef(runAiAnalysis);
   runAiAnalysisRef.current = runAiAnalysis;
 
@@ -743,15 +1480,24 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     const scheduleCycle = (delayMs: number) => {
       timerId = window.setTimeout(async () => {
         if (cancelled) return;
+        const cycleStartedAt = Date.now();
         await runAiAnalysisRef.current(false);
         if (!cancelled) {
-          scheduleCycle(clampSyncIntervalSec(syncIntervalSec) * 1000);
+          const targetCadenceMs = clampSyncIntervalSec(syncIntervalSec) * 1000;
+          const elapsed = Date.now() - cycleStartedAt;
+          // Rapidly acquire the 2nd keyframe in moving-video mode so lookahead playback starts immediately
+          const needInitialCushion =
+            frameBufferRef.current.length > 0 && keyframesRef.current.length < 2;
+          const nextDelay = needInitialCushion
+            ? 350
+            : Math.max(150, targetCadenceMs - elapsed);
+          scheduleCycle(nextDelay);
         }
       }, delayMs);
     };
 
-    // Run initial synchronized scan shortly after stream mounts so bounding boxes appear automatically
-    scheduleCycle(1800);
+    // Start first synchronized scan promptly so the initial committed frame releases quickly
+    scheduleCycle(550);
 
     return () => {
       cancelled = true;
@@ -791,7 +1537,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
     let annotatedDataUrl = '';
     const { element: sourceEl } = getActiveVisualSource();
-    const drawTarget = sourceEl || imgRef.current;
+    const activeBufferedFrame =
+      useDelayLockCanvas && delayCanvasReady
+        ? lastDisplayedFrameRef.current ||
+          frameBufferRef.current[frameBufferRef.current.length - 1] ||
+          null
+        : null;
+    const drawTarget =
+      activeBufferedFrame?.canvas ||
+      lastCommittedStaticCanvasRef.current ||
+      sourceEl ||
+      imgRef.current;
     if (drawTarget) {
       try {
         annotatedDataUrl = renderAnnotatedEvidenceDataUrl({
@@ -802,7 +1558,22 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           reason: reasonText,
         });
       } catch {
-        annotatedDataUrl = '';
+        const fallbackImg = imgRef.current;
+        if (fallbackImg && fallbackImg.complete && fallbackImg.naturalWidth > 0) {
+          try {
+            annotatedDataUrl = renderAnnotatedEvidenceDataUrl({
+              source: fallbackImg,
+              boxes: drillBoxes,
+              timestamp: ts,
+              article: chosenLaw.article,
+              reason: reasonText,
+            });
+          } catch {
+            annotatedDataUrl = '';
+          }
+        } else {
+          annotatedDataUrl = '';
+        }
       }
     }
 
@@ -828,6 +1599,48 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       acknowledged: false,
     };
 
+    // Ensure drill boxes highlight immediately on the unified committed canvas in both video & static modes
+    const drillTracked: TrackedBox[] = drillBoxes.map((b, idx) => ({
+      ...b,
+      trackId: nextTrackIdRef.current + idx,
+    }));
+    nextTrackIdRef.current += drillBoxes.length;
+
+    if (activeBufferedFrame) {
+      const drillKf: SyncedAiKeyframe = {
+        frameSeq: activeBufferedFrame.seq,
+        timestampMs: activeBufferedFrame.timestampMs,
+        boxes: drillTracked,
+        counts: liveCounts,
+        trafficLightState:
+          trafficLightState === 'red' ||
+          trafficLightState === 'green' ||
+          trafficLightState === 'yellow'
+            ? trafficLightState
+            : 'unknown',
+        sceneSummary: `已針對 NWT0582 直播畫面完成警報演練存證：${chosenLaw.shortLabel}（${chosenLaw.article}）。`,
+        latencyMs: lastLatencyMsRef.current ?? 1200,
+        epoch: activeBufferedFrame.epoch ?? 0,
+      };
+      keyframesRef.current = [
+        ...keyframesRef.current.filter((k) => k.frameSeq < activeBufferedFrame.seq),
+        drillKf,
+      ];
+      committedPlayheadRef.current = {
+        playheadMs: activeBufferedFrame.timestampMs,
+        epoch: activeBufferedFrame.epoch ?? 0,
+      };
+      opticalTrackCacheRef.current.clear();
+    } else if (effectiveDelayLock && drawTarget) {
+      const staticCanvas =
+        drawTarget instanceof HTMLCanvasElement
+          ? drawTarget
+          : cloneSourceToCanvas(drawTarget, 960);
+      if (staticCanvas) {
+        commitStaticFrameToCanvas(staticCanvas, drillTracked);
+      }
+    }
+
     setOverlayBoxes(drillBoxes);
     setLastScanTime(ts);
     setSceneSummary(`已針對 NWT0582 直播畫面完成警報演練存證：${chosenLaw.shortLabel}（${chosenLaw.article}）。`);
@@ -841,12 +1654,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so selecting the same file again still triggers onChange
+    e.target.value = '';
     if (!file) return;
     stopScreenCapture();
-    if (uploadedMediaUrl) {
-      URL.revokeObjectURL(uploadedMediaUrl);
-    }
     const url = URL.createObjectURL(file);
+    lastFrameSignatureRef.current = null;
+    lastCommittedStaticCanvasRef.current = null;
+    setDelayCanvasReady(false);
+    setSyncStage(delayLockEnabled ? 'awaiting-first-ai' : 'live-raw');
+    setTrackingModeLabel(delayLockEnabled ? '等待首幀辨識完成' : '即時原始畫面');
     setUploadedMediaUrl(url);
     setUploadedMediaType(file.type.startsWith('video/') ? 'video' : 'image');
     setFeedMode('upload');
@@ -863,7 +1680,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const upstreamFreshness = formatUpstreamFreshness(upstreamUpdatedAt);
 
   const streamBadgeText =
-    feedMode === 'screen' && screenStreamActive
+    effectiveDelayLock && delayCanvasReady
+      ? useDelayLockCanvas
+        ? `辨識完畢釋出 (-${(activeDelayReadoutMs / 1000).toFixed(1)}s)`
+        : '辨識完畢同步釋出'
+      : effectiveDelayLock
+      ? '首幀 AI 辨識同步中'
+      : delayLockEnabled && canvasTainted && isHlsLivePlaying
+      ? 'HLS 直連串流（覆蓋層同步）'
+      : feedMode === 'screen' && screenStreamActive
       ? '直播分頁擷取中'
       : feedMode === 'snapshot' && isHlsLivePlaying && hlsSnapshotReady
       ? '高頻即時擷取 (1s)'
@@ -956,6 +1781,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 aria-selected={feedMode === 'hls'}
                 onClick={() => {
                   stopScreenCapture();
+                  lastFrameSignatureRef.current = null;
                   setFeedMode('hls');
                   setHlsRetryNonce((n) => n + 1);
                 }}
@@ -973,6 +1799,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 aria-selected={feedMode === 'snapshot'}
                 onClick={() => {
                   stopScreenCapture();
+                  lastFrameSignatureRef.current = null;
                   setFeedMode('snapshot');
                 }}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -1027,7 +1854,39 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             data-testid="live-monitor-viewport"
             className="relative w-full aspect-video bg-slate-950 overflow-hidden select-none"
           >
-            {/* HLS Live Video Element (kept mounted without display:none so Chrome never pauses decoding during 1-FPS sampling) */}
+            {/* Unified Strict Commit-Before-Display Canvas (never releases a frame before AI recognition completes) */}
+            {effectiveDelayLock && (
+              <canvas
+                ref={delayDisplayCanvasRef}
+                data-testid="delay-lock-canvas"
+                data-sync-stage={syncStage}
+                data-committed-seq={committedSeq}
+                data-tracked-count={trackedObjectCount}
+                data-tracking-mode={trackingModeLabel}
+                aria-label="完全同步辨識後釋出畫面"
+                className={`w-full h-full object-contain bg-slate-950 ${
+                  delayCanvasReady ? 'relative z-10 block' : 'hidden'
+                }`}
+              />
+            )}
+
+            {/* Calm holding overlay while awaiting the very first AI-verified frame */}
+            {effectiveDelayLock &&
+              !delayCanvasReady &&
+              !snapshotError &&
+              !(feedMode === 'screen' && !screenStreamActive) && (
+                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950 text-slate-200 gap-2.5 px-6 text-center">
+                  <Loader2 className="w-6 h-6 animate-spin text-sky-400" aria-hidden="true" />
+                  <span className="text-sm font-medium">
+                    首幀 AI 辨識同步中，完成後釋出穩定畫面...
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    已啟用「辨識完再釋出」模式，確保每一幀畫面與辨識框完全鎖定不閃爍
+                  </span>
+                </div>
+              )}
+
+            {/* HLS Live Video Element (kept at opacity-100 behind opaque z-10 canvas so Chromium never throttles/pauses video decoding) */}
             {usesHlsTransport && (
               <video
                 ref={videoRef}
@@ -1035,15 +1894,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 autoPlay
                 playsInline
                 className={`w-full h-full object-contain bg-slate-950 ${
-                  feedMode === 'hls' && isHlsLivePlaying
+                  !effectiveDelayLock && feedMode === 'hls' && isHlsLivePlaying
                     ? 'relative z-10 opacity-100'
-                    : 'absolute inset-0 opacity-0 pointer-events-none'
+                    : 'absolute inset-0 z-0 opacity-100 pointer-events-none'
                 }`}
               />
             )}
 
-            {/* True 1-FPS Live Frame Canvas when High-Frequency Mode is backed by real HLS stream */}
-            {feedMode === 'snapshot' && isHlsLivePlaying && (
+            {/* True 1-FPS Live Frame Canvas when High-Frequency Mode is backed by real HLS stream (only when raw live mode is chosen) */}
+            {feedMode === 'snapshot' && isHlsLivePlaying && !effectiveDelayLock && (
               <canvas
                 ref={snapshotCanvasRef}
                 aria-label="新北市板橋區中山路1段、新站路 NWT0582 每秒即時取幀畫面"
@@ -1053,7 +1912,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               />
             )}
 
-            {/* Fallback NWT0582 Snapshot (shown while HLS connects or when NTPC HLS is geo-blocked) */}
+            {/* Backstage / Fallback NWT0582 Snapshot (hidden backstage while commit-before-display paints atomically) */}
             {showingSnapshotFallback && (
               <>
                 {snapshotUrl && (
@@ -1066,23 +1925,35 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       snapshotLoadedRef.current = true;
                       setSnapshotLoaded(true);
                       setSnapshotError(null);
+                      if (
+                        effectiveDelayLock &&
+                        liveSyncEnabled &&
+                        !delayCanvasReadyRef.current &&
+                        !inFlightRef.current
+                      ) {
+                        runAiAnalysisRef.current(false);
+                      }
                     }}
                     onError={() => {
                       if (!snapshotLoadedRef.current) {
                         setSnapshotError('即時影像暫時無法連線，請點擊重新整理。');
                       }
                     }}
-                    className="w-full h-full object-contain bg-slate-950"
+                    className={
+                      effectiveDelayLock
+                        ? 'absolute inset-0 z-0 w-full h-full object-contain pointer-events-none'
+                        : 'w-full h-full object-contain bg-slate-950'
+                    }
                   />
                 )}
-                {!snapshotLoaded && !snapshotError && (
+                {!effectiveDelayLock && !snapshotLoaded && !snapshotError && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-slate-300 gap-2">
                     <Loader2 className="w-6 h-6 animate-spin" aria-hidden="true" />
                     <span className="text-xs">正在連線 NWT0582 直播畫面...</span>
                   </div>
                 )}
                 {snapshotError && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/95 text-slate-200 p-6 text-center gap-3">
+                  <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/95 text-slate-200 p-6 text-center gap-3">
                     <Camera className="w-8 h-8 text-slate-400" aria-hidden="true" />
                     <p className="text-sm max-w-md">{snapshotError}</p>
                     <button
@@ -1099,7 +1970,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
             {/* Live Browser Tab / Window Stream Capture (30fps from tw.live tab) */}
             {feedMode === 'screen' && (
-              <div className="w-full h-full flex items-center justify-center bg-slate-950">
+              <div
+                className={
+                  screenStreamActive && effectiveDelayLock
+                    ? 'absolute inset-0 z-0 opacity-100 pointer-events-none'
+                    : 'w-full h-full flex items-center justify-center bg-slate-950'
+                }
+              >
                 {screenStreamActive ? (
                   <video
                     ref={screenVideoRef}
@@ -1131,7 +2008,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
             {/* Uploaded Video / Photo Live Sync */}
             {feedMode === 'upload' && uploadedMediaUrl && (
-              <div className="w-full h-full flex items-center justify-center bg-slate-950">
+              <div
+                className={
+                  effectiveDelayLock
+                    ? 'absolute inset-0 z-0 opacity-100 pointer-events-none'
+                    : 'w-full h-full flex items-center justify-center bg-slate-950'
+                }
+              >
                 {uploadedMediaType === 'video' ? (
                   <video
                     ref={uploadVideoRef}
@@ -1139,7 +2022,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     autoPlay
                     loop
                     muted
-                    controls
+                    controls={!effectiveDelayLock}
                     playsInline
                     className="w-full h-full object-contain"
                   />
@@ -1148,14 +2031,19 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     ref={uploadImgRef}
                     src={uploadedMediaUrl}
                     alt="使用者上傳之測試路口影像"
+                    onLoad={() => {
+                      if (effectiveDelayLock && liveSyncEnabled && !inFlightRef.current) {
+                        runAiAnalysisRef.current(true);
+                      }
+                    }}
                     className="w-full h-full object-contain"
                   />
                 )}
               </div>
             )}
 
-            {/* Real-Time SVG AI Detection Bounding Box Overlay */}
-            {overlayBoxes.length > 0 && (
+            {/* Real-Time SVG AI Detection Bounding Box Overlay (used when commit-before-display is off or direct HLS is cross-origin tainted) */}
+            {overlayBoxes.length > 0 && !effectiveDelayLock && (
               <svg
                 viewBox="0 0 1000 1000"
                 preserveAspectRatio="none"
@@ -1188,8 +2076,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </svg>
             )}
 
-            {/* Crisp Non-Stretched HTML Bounding Box Labels */}
-            {overlayBoxes.length > 0 && (
+            {/* Crisp Non-Stretched HTML Bounding Box Labels (used when commit-before-display is off or direct HLS is cross-origin tainted) */}
+            {overlayBoxes.length > 0 && !effectiveDelayLock && (
               <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
                 {overlayBoxes.map((box, idx) => {
                   const leftPct = Math.max(0, Math.min(82, box.xmin / 10));
@@ -1257,6 +2145,21 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular text-slate-600">
+              {delayLockEnabled && (
+                <>
+                  <span className="font-sans font-semibold text-blue-700">
+                    {canvasTainted
+                      ? '直連串流（跨網域受限，已自動切換覆蓋層）'
+                      : trackingModeLabel}
+                    {useDelayLockCanvas && bufferAheadReadoutMs > 0
+                      ? ` · 已辨識緩衝 ${(bufferAheadReadoutMs / 1000).toFixed(1)}s`
+                      : ''}
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    /
+                  </span>
+                </>
+              )}
               <span>已同步 {syncedFramesCount} 幀</span>
               {skippedFramesCount > 0 && (
                 <>
@@ -1348,6 +2251,37 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {/* Strict Commit-Before-Display Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDelayLockEnabled((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      lastFrameSignatureRef.current = null;
+                      lastCommittedStaticCanvasRef.current = null;
+                      setDelayCanvasReady(false);
+                      setSyncStage('awaiting-first-ai');
+                      setTrackingModeLabel('等待首幀辨識完成');
+                    }
+                    return next;
+                  });
+                }}
+                aria-pressed={delayLockEnabled}
+                title="完全等待 AI 辨識完成後再將畫面與辨識框同步釋出，徹底消除畫面閃爍與框位漂移"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  delayLockEnabled
+                    ? 'bg-blue-50 text-[#0F2942] border-blue-200 hover:bg-blue-100/70'
+                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                <Crosshair
+                  className={`w-3.5 h-3.5 ${delayLockEnabled ? 'text-blue-700' : 'text-slate-400'}`}
+                  aria-hidden="true"
+                />
+                {delayLockEnabled ? '辨識完再釋出' : '即時原始畫面'}
+              </button>
+
               {/* Speed Mode Segmented Selector */}
               <div
                 role="group"

@@ -16,9 +16,12 @@ import {
   TrafficFlowLog,
 } from '../domain/taiwanTrafficLaws';
 import {
+  AnalyticsPeriod,
   computeAnalyticsSummary,
   computeLawBreakdown,
   computeVehicleComposition,
+  filterViolationsByPeriod,
+  PEAK_HOURS_SET,
   serializeViolationsToCsv,
 } from '../domain/analytics';
 
@@ -26,8 +29,6 @@ interface AnalyticsDashboardViewProps {
   flowLogs: TrafficFlowLog[];
   violations: DetectedViolation[];
 }
-
-type PeriodFilter = 'all' | 'peak' | 'offpeak';
 
 const CONGESTION_TEXT: Record<TrafficFlowLog['congestionLevel'], string> = {
   smooth: '順暢',
@@ -39,19 +40,23 @@ export const AnalyticsDashboardView: React.FC<AnalyticsDashboardViewProps> = ({
   flowLogs,
   violations,
 }) => {
-  const [period, setPeriod] = useState<PeriodFilter>('all');
+  const [period, setPeriod] = useState<AnalyticsPeriod>('all');
 
   const scopedLogs = useMemo(() => {
     if (period === 'all') return flowLogs;
-    const peakHours = new Set(['07:00', '08:00', '09:00', '17:00', '18:00', '19:00']);
     return flowLogs.filter((l) =>
-      period === 'peak' ? peakHours.has(l.hourLabel) : !peakHours.has(l.hourLabel)
+      period === 'peak' ? PEAK_HOURS_SET.has(l.hourLabel) : !PEAK_HOURS_SET.has(l.hourLabel)
     );
   }, [flowLogs, period]);
 
+  const scopedViolations = useMemo(
+    () => filterViolationsByPeriod(violations, period),
+    [violations, period]
+  );
+
   const summary = useMemo(
-    () => computeAnalyticsSummary(scopedLogs, violations),
-    [scopedLogs, violations]
+    () => computeAnalyticsSummary(scopedLogs, scopedViolations),
+    [scopedLogs, scopedViolations]
   );
 
   const composition = useMemo(
@@ -60,12 +65,12 @@ export const AnalyticsDashboardView: React.FC<AnalyticsDashboardViewProps> = ({
   );
 
   const lawBreakdown = useMemo(
-    () => computeLawBreakdown(violations),
-    [violations]
+    () => computeLawBreakdown(scopedViolations),
+    [scopedViolations]
   );
 
   const handleExportCsv = () => {
-    const csv = serializeViolationsToCsv(violations);
+    const csv = serializeViolationsToCsv(scopedViolations);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -187,8 +192,8 @@ export const AnalyticsDashboardView: React.FC<AnalyticsDashboardViewProps> = ({
               左側縱軸為各時段人車流量（車次／人次），右側紅線為該時段違規件數
             </p>
           </div>
-          <div className="h-[320px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="h-[320px] w-full min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={280}>
               <ComposedChart
                 data={scopedLogs}
                 margin={{ top: 10, right: 12, left: -12, bottom: 0 }}

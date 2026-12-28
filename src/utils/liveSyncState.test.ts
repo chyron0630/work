@@ -6,8 +6,12 @@ import {
   formatLatencyLabel,
   formatUpstreamFreshness,
   getCaptureParamsForMode,
+  isCanvasSecurityError,
   isDuplicateLiveViolation,
+  shouldAutoRetryHlsFromFallback,
+  shouldForceHlsReconnect,
   shouldRecoverStalledVideo,
+  shouldUseCommitCanvas,
 } from './liveSyncState';
 
 test('clampSyncIntervalSec snaps to supported live sync cadences including 2s', () => {
@@ -79,4 +83,36 @@ test('formatUpstreamFreshness detects fresh vs stale static thumbnails', () => {
     isStale: false,
   });
 });
+
+test('isCanvasSecurityError detects DOMException SecurityError and tainted canvas messages', () => {
+  assert.equal(isCanvasSecurityError({ name: 'SecurityError', message: 'blocked' }), true);
+  assert.equal(
+    isCanvasSecurityError(new Error('The canvas has been tainted by cross-origin data.')),
+    true
+  );
+  assert.equal(isCanvasSecurityError(new Error('Network timeout')), false);
+  assert.equal(isCanvasSecurityError(null), false);
+});
+
+test('shouldUseCommitCanvas disables canvas hiding when cross-origin stream taints canvas', () => {
+  assert.equal(shouldUseCommitCanvas(true, false), true);
+  assert.equal(shouldUseCommitCanvas(true, true), false);
+  assert.equal(shouldUseCommitCanvas(false, false), false);
+  assert.equal(shouldUseCommitCanvas(false, true), false);
+});
+
+test('shouldForceHlsReconnect triggers full HLS rebuild after repeated failed recoveries', () => {
+  assert.equal(shouldForceHlsReconnect(0, 3), false);
+  assert.equal(shouldForceHlsReconnect(2, 3), false);
+  assert.equal(shouldForceHlsReconnect(3, 3), true);
+  assert.equal(shouldForceHlsReconnect(5, 3), true);
+});
+
+test('shouldAutoRetryHlsFromFallback retries only when HLS previously succeeded in this session', () => {
+  assert.equal(shouldAutoRetryHlsFromFallback(true, 'fallback-snapshot'), true);
+  assert.equal(shouldAutoRetryHlsFromFallback(false, 'fallback-snapshot'), false);
+  assert.equal(shouldAutoRetryHlsFromFallback(true, 'playing-direct'), false);
+  assert.equal(shouldAutoRetryHlsFromFallback(true, 'trying-direct'), false);
+});
+
 

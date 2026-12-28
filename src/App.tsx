@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BarChart3,
@@ -72,26 +72,50 @@ function TrafficMonitoringWorkspace() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
+  const flowLogsRef = useRef<TrafficFlowLog[]>(flowLogs);
+  flowLogsRef.current = flowLogs;
+
   // Hydrate locally persisted server records on mount
   useEffect(() => {
     let active = true;
     fetch('/api/records')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { violations?: DetectedViolation[]; flowLogs?: TrafficFlowLog[] } | null) => {
-        if (!active || !data) return;
-        if (Array.isArray(data.violations) && data.violations.length > 0) {
-          setViolations((prev) => {
-            const seen = new Set(data.violations!.map((v) => v.id));
-            return [...data.violations!, ...prev.filter((p) => !seen.has(p.id))];
-          });
+      .then(
+        (
+          data: {
+            violations?: DetectedViolation[];
+            deletedViolationIds?: string[];
+            flowLogs?: TrafficFlowLog[];
+          } | null
+        ) => {
+          if (!active || !data) return;
+          const deletedSet = new Set(
+            Array.isArray(data.deletedViolationIds) ? data.deletedViolationIds : []
+          );
+          const persistedViolations = Array.isArray(data.violations) ? data.violations : [];
+          if (persistedViolations.length > 0 || deletedSet.size > 0) {
+            setViolations((prev) => {
+              const seen = new Set(persistedViolations.map((v) => v.id));
+              const remaining = prev.filter((p) => !seen.has(p.id) && !deletedSet.has(p.id));
+              return [...persistedViolations, ...remaining];
+            });
+          }
+          if (Array.isArray(data.flowLogs) && data.flowLogs.length > 0) {
+            setFlowLogs((prev) => {
+              const byHour = new Map<string, TrafficFlowLog>();
+              for (const item of prev) {
+                byHour.set(item.hourLabel, item);
+              }
+              for (const persisted of data.flowLogs!) {
+                byHour.set(persisted.hourLabel, persisted);
+              }
+              return Array.from(byHour.values()).sort((a, b) =>
+                a.hourLabel.localeCompare(b.hourLabel)
+              );
+            });
+          }
         }
-        if (Array.isArray(data.flowLogs) && data.flowLogs.length > 0) {
-          setFlowLogs((prev) => {
-            const seen = new Set(prev.map((l) => l.id));
-            return [...prev, ...data.flowLogs!.filter((l) => !seen.has(l.id))];
-          });
-        }
-      })
+      )
       .catch(() => {
         // Keep baseline state cleanly if local store is empty
       });
@@ -131,8 +155,10 @@ function TrafficMonitoringWorkspace() {
   const handleSignIn = async () => {
     setAuthError(null);
     try {
-      await signInWithGoogle();
-      setSyncNotice('已連線雲端 Firestore，新增違規截圖與流量紀錄將自動同步。');
+      const signedInUser = await signInWithGoogle();
+      if (signedInUser) {
+        setSyncNotice('已連線雲端 Firestore，新增違規截圖與流量紀錄將自動同步。');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '登入失敗';
       setAuthError(msg);
@@ -180,28 +206,28 @@ function TrafficMonitoringWorkspace() {
       const hourLabel = `${String(now.getHours()).padStart(2, '0')}:00`;
       const deltaTotal = computeTotalCounts(counts);
 
-      setFlowLogs((prev) => {
-        const idx = prev.findIndex((l) => l.hourLabel === hourLabel);
-        if (idx >= 0) {
-          const updated = [...prev];
-          const curr = updated[idx];
-          const nextCars = curr.cars + counts.cars;
-          const nextMoto = curr.motorcycles + counts.motorcycles;
-          const nextHeavy = curr.heavyVehicles + counts.heavyVehicles;
-          const nextPed = curr.pedestrians + counts.pedestrians;
-          updated[idx] = {
-            ...curr,
-            cars: nextCars,
-            motorcycles: nextMoto,
-            heavyVehicles: nextHeavy,
-            pedestrians: nextPed,
-            totalVolume: nextCars + nextMoto + nextHeavy + nextPed,
-            violationCount: curr.violationCount + violationCount,
-            congestionLevel: computeCongestionLevel(counts),
-          };
-          return updated;
-        }
-        const newLog: TrafficFlowLog = {
+      const currentLogs = flowLogsRef.current;
+      const existingIdx = currentLogs.findIndex((l) => l.hourLabel === hourLabel);
+
+      let persistedLog: TrafficFlowLog;
+      if (existingIdx >= 0) {
+        const curr = currentLogs[existingIdx];
+        const nextCars = curr.cars + counts.cars;
+        const nextMoto = curr.motorcycles + counts.motorcycles;
+        const nextHeavy = curr.heavyVehicles + counts.heavyVehicles;
+        const nextPed = curr.pedestrians + counts.pedestrians;
+        persistedLog = {
+          ...curr,
+          cars: nextCars,
+          motorcycles: nextMoto,
+          heavyVehicles: nextHeavy,
+          pedestrians: nextPed,
+          totalVolume: nextCars + nextMoto + nextHeavy + nextPed,
+          violationCount: curr.violationCount + violationCount,
+          congestionLevel: computeCongestionLevel(counts),
+        };
+      } else {
+        persistedLog = {
           id: `scan-${Date.now()}`,
           cameraId: CAMERA_METADATA.id,
           timestamp: now.toISOString(),
@@ -214,16 +240,26 @@ function TrafficMonitoringWorkspace() {
           violationCount,
           congestionLevel: computeCongestionLevel(counts),
         };
-        if (user) {
-          saveFlowLogToCloud(user, newLog).catch(() => {});
+      }
+
+      setFlowLogs((prev) => {
+        const idx = prev.findIndex((l) => l.hourLabel === hourLabel);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = persistedLog;
+          return updated;
         }
-        fetch('/api/flow-logs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newLog),
-        }).catch(() => {});
-        return [...prev, newLog];
+        return [...prev, persistedLog].sort((a, b) => a.hourLabel.localeCompare(b.hourLabel));
       });
+
+      if (user) {
+        saveFlowLogToCloud(user, persistedLog).catch(() => {});
+      }
+      fetch('/api/flow-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(persistedLog),
+      }).catch(() => {});
     },
     [user]
   );

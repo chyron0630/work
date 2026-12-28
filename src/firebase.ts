@@ -10,11 +10,10 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDocFromServer,
+  getDoc,
   getDocs,
   getFirestore,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -85,20 +84,23 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
+export async function signInWithGoogle(): Promise<User | null> {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const code = (error as { code?: string } | null)?.code ?? '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return null;
     }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('瀏覽器封鎖了 Google 登入視窗，請允許彈出視窗後再試一次。');
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error('目前網域尚未加入 Firebase 授權網域，本機存證與即時辨識仍可正常使用。');
+    }
+    throw new Error('Google 登入暫時無法完成，請稍後再試。');
   }
-}
-testConnection();
-
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
 }
 
 export async function signOutOperator(): Promise<void> {
@@ -106,10 +108,21 @@ export async function signOutOperator(): Promise<void> {
 }
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_LAW_CODE_PATTERN = /^TW-[0-9-]+$/;
 
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
   return SAFE_ID_PATTERN.test(cleaned) ? cleaned : `rec-${Date.now()}`;
+}
+
+function nonEmpty(value: string | undefined, fallback: string, maxLen: number): string {
+  const trimmed = (value ?? '').trim();
+  return (trimmed.length > 0 ? trimmed : fallback).slice(0, maxLen);
+}
+
+function clampInt(value: number | undefined, min: number, max: number): number {
+  const n = Math.round(Number(value) || 0);
+  return Math.min(max, Math.max(min, n));
 }
 
 export async function saveViolationToCloud(
@@ -118,23 +131,26 @@ export async function saveViolationToCloud(
 ): Promise<void> {
   const docId = sanitizeId(violation.id);
   const path = `violations/${docId}`;
+  const validLawCode = SAFE_LAW_CODE_PATTERN.test(violation.lawCode)
+    ? violation.lawCode.slice(0, 24)
+    : 'TW-53-1';
   try {
     const payload: Record<string, unknown> = {
       ownerId: user.uid.slice(0, 128),
-      cameraId: violation.cameraId.slice(0, 32),
-      cameraName: violation.cameraName.slice(0, 120),
-      capturedAtText: violation.timestamp.slice(0, 40),
-      lawCode: violation.lawCode.slice(0, 24),
-      article: violation.article.slice(0, 120),
-      violationTitle: violation.violationTitle.slice(0, 160),
-      reason: violation.reason.slice(0, 600),
+      cameraId: nonEmpty(violation.cameraId, 'NWT0582', 32),
+      cameraName: nonEmpty(violation.cameraName, '中山路1段、新站路', 120),
+      capturedAtText: nonEmpty(violation.timestamp, new Date().toISOString(), 40),
+      lawCode: validLawCode,
+      article: nonEmpty(violation.article, '道路交通管理處罰條例', 120),
+      violationTitle: nonEmpty(violation.violationTitle, '交通違規紀錄', 160),
+      reason: nonEmpty(violation.reason, '即時偵測違規行為', 600),
       targetType: violation.targetType,
       severity: violation.severity,
-      fineRange: violation.fineRange.slice(0, 64),
-      penaltyPoints: Math.min(12, Math.max(0, Math.round(violation.penaltyPoints))),
-      confidence: Math.min(1, Math.max(0, Number(violation.confidence))),
+      fineRange: nonEmpty(violation.fineRange, 'NT$600 – NT$1,800', 64),
+      penaltyPoints: clampInt(violation.penaltyPoints, 0, 12),
+      confidence: Math.min(1, Math.max(0, Number(violation.confidence) || 0.85)),
       status: 'pending',
-      screenshotUrl: violation.screenshotUrl.slice(0, 300),
+      screenshotUrl: nonEmpty(violation.screenshotUrl, '/api/cam/snapshot', 300),
       sourceMode: violation.sourceMode,
       acknowledged: Boolean(violation.acknowledged),
       createdAt: serverTimestamp(),
@@ -156,6 +172,11 @@ export async function updateViolationInCloud(
   const docId = sanitizeId(violationId);
   const path = `violations/${docId}`;
   try {
+    const ref = doc(db, 'violations', docId);
+    const existing = await getDoc(ref);
+    // Baseline local-only records do not exist in Firestore; skip cloud update cleanly
+    if (!existing.exists()) return;
+
     const payload: Record<string, unknown> = {
       updatedAt: serverTimestamp(),
     };
@@ -166,8 +187,10 @@ export async function updateViolationInCloud(
     if (typeof updates.notes === 'string') {
       payload.notes = updates.notes.slice(0, 500);
     }
-    await updateDoc(doc(db, 'violations', docId), payload);
+    await updateDoc(ref, payload);
   } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    if (code === 'not-found' || code === 'permission-denied') return;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -176,8 +199,13 @@ export async function deleteViolationFromCloud(violationId: string): Promise<voi
   const docId = sanitizeId(violationId);
   const path = `violations/${docId}`;
   try {
-    await deleteDoc(doc(db, 'violations', docId));
+    const ref = doc(db, 'violations', docId);
+    const existing = await getDoc(ref);
+    if (!existing.exists()) return;
+    await deleteDoc(ref);
   } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    if (code === 'not-found' || code === 'permission-denied') return;
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
@@ -185,58 +213,80 @@ export async function deleteViolationFromCloud(violationId: string): Promise<voi
 export async function loadViolationsFromCloud(user: User): Promise<DetectedViolation[]> {
   const path = 'violations';
   try {
+    // Query using single-field ownerId index and sort descending client-side so no manual composite index is required
     const q = query(
       collection(db, path),
       where('ownerId', '==', user.uid),
-      orderBy('createdAt', 'desc'),
-      limit(60)
+      limit(100)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
+    const docsWithOrder = snap.docs.map((d) => {
       const data = d.data();
+      const createdAtMs =
+        typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : 0;
       return {
-        id: d.id,
-        cameraId: String(data.cameraId || 'NWT0582'),
-        cameraName: String(data.cameraName || '中山路1段、新站路'),
-        timestamp: String(data.capturedAtText || ''),
-        lawCode: String(data.lawCode || 'TW-53-1'),
-        article: String(data.article || ''),
-        violationTitle: String(data.violationTitle || ''),
-        reason: String(data.reason || ''),
-        targetType: (data.targetType as DetectedViolation['targetType']) || 'vehicle',
-        severity: (data.severity as DetectedViolation['severity']) || 'high',
-        fineRange: String(data.fineRange || ''),
-        penaltyPoints: Number(data.penaltyPoints || 0),
-        confidence: Number(data.confidence || 0.85),
-        status: (data.status as ReviewStatus) || 'pending',
-        screenshotUrl: String(data.screenshotUrl || '/api/cam/snapshot'),
-        boxes: [],
-        countsAtCapture: { cars: 0, motorcycles: 0, heavyVehicles: 0, pedestrians: 0 },
-        sourceMode: (data.sourceMode as DetectedViolation['sourceMode']) || 'live-nwt0582',
-        acknowledged: Boolean(data.acknowledged),
-        notes: typeof data.notes === 'string' ? data.notes : undefined,
+        createdAtMs,
+        record: {
+          id: d.id,
+          cameraId: String(data.cameraId || 'NWT0582'),
+          cameraName: String(data.cameraName || '中山路1段、新站路'),
+          timestamp: String(data.capturedAtText || ''),
+          lawCode: String(data.lawCode || 'TW-53-1'),
+          article: String(data.article || ''),
+          violationTitle: String(data.violationTitle || ''),
+          reason: String(data.reason || ''),
+          targetType: (data.targetType as DetectedViolation['targetType']) || 'vehicle',
+          severity: (data.severity as DetectedViolation['severity']) || 'high',
+          fineRange: String(data.fineRange || ''),
+          penaltyPoints: Number(data.penaltyPoints || 0),
+          confidence: Number(data.confidence || 0.85),
+          status: (data.status as ReviewStatus) || 'pending',
+          screenshotUrl: String(data.screenshotUrl || '/api/cam/snapshot'),
+          boxes: [],
+          countsAtCapture: { cars: 0, motorcycles: 0, heavyVehicles: 0, pedestrians: 0 },
+          sourceMode: (data.sourceMode as DetectedViolation['sourceMode']) || 'live-nwt0582',
+          acknowledged: Boolean(data.acknowledged),
+          notes: typeof data.notes === 'string' ? data.notes : undefined,
+        } satisfies DetectedViolation,
       };
     });
+    docsWithOrder.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return docsWithOrder.slice(0, 60).map((entry) => entry.record);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
 export async function saveFlowLogToCloud(user: User, log: TrafficFlowLog): Promise<void> {
-  const docId = sanitizeId(log.id);
+  // trafficFlowLogs are append-only in firestore.rules (allow update: if false),
+  // so every telemetry snapshot writes a unique document ID with schema-safe bounds.
+  const hourSlug = log.hourLabel.replace(/[^0-9]/g, '').slice(0, 6) || '0000';
+  const uniqueSuffix = Math.random().toString(36).slice(2, 6);
+  const docId = sanitizeId(`flow-${hourSlug}-${Date.now()}-${uniqueSuffix}`);
   const path = `trafficFlowLogs/${docId}`;
+  const cars = clampInt(log.cars, 0, 10000);
+  const motorcycles = clampInt(log.motorcycles, 0, 10000);
+  const heavyVehicles = clampInt(log.heavyVehicles, 0, 10000);
+  const pedestrians = clampInt(log.pedestrians, 0, 10000);
+  const totalVolume = clampInt(cars + motorcycles + heavyVehicles + pedestrians, 0, 40000);
+  const congestionLevel =
+    log.congestionLevel === 'smooth' ||
+    log.congestionLevel === 'moderate' ||
+    log.congestionLevel === 'congested'
+      ? log.congestionLevel
+      : 'smooth';
   try {
     await setDoc(doc(db, 'trafficFlowLogs', docId), {
       ownerId: user.uid.slice(0, 128),
-      cameraId: log.cameraId.slice(0, 32),
-      hourLabel: log.hourLabel.slice(0, 16),
-      cars: Math.max(0, Math.round(log.cars)),
-      motorcycles: Math.max(0, Math.round(log.motorcycles)),
-      heavyVehicles: Math.max(0, Math.round(log.heavyVehicles)),
-      pedestrians: Math.max(0, Math.round(log.pedestrians)),
-      totalVolume: Math.max(0, Math.round(log.totalVolume)),
-      violationCount: Math.max(0, Math.round(log.violationCount)),
-      congestionLevel: log.congestionLevel,
+      cameraId: nonEmpty(log.cameraId, 'NWT0582', 32),
+      hourLabel: nonEmpty(log.hourLabel, '00:00', 16),
+      cars,
+      motorcycles,
+      heavyVehicles,
+      pedestrians,
+      totalVolume,
+      violationCount: clampInt(log.violationCount, 0, 1000),
+      congestionLevel,
       createdAt: serverTimestamp(),
     });
   } catch (error) {

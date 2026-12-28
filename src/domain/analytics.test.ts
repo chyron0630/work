@@ -5,7 +5,9 @@ import {
   computeCongestionLevel,
   computeLawBreakdown,
   computeVehicleComposition,
+  extractHourLabelFromTimestamp,
   filterViolations,
+  filterViolationsByPeriod,
   serializeViolationsToCsv,
 } from './analytics';
 import {
@@ -211,3 +213,22 @@ test('serializeViolationsToCsv includes UTF-8 BOM and escapes commas/quotes', ()
   assert.ok(csv.includes('"車輛""未禮讓"", 距離過近"'));
   assert.ok(csv.includes('已確認舉發'));
 });
+
+test('filterViolationsByPeriod splits peak and offpeak violations accurately by timestamp hour', () => {
+  assert.equal(extractHourLabelFromTimestamp('2026-12-28 08:14:22'), '08:00');
+  assert.equal(extractHourLabelFromTimestamp('2026-12-28T12:08:47+08:00'), '12:00');
+
+  const mixed: DetectedViolation[] = [
+    sampleViolations[0], // 08:14 (peak)
+    { ...sampleViolations[1], id: 'VIO-OFFPEAK', timestamp: '2026-12-28 12:31:05' }, // 12:31 (offpeak)
+  ];
+
+  const peakOnly = filterViolationsByPeriod(mixed, 'peak');
+  const offpeakOnly = filterViolationsByPeriod(mixed, 'offpeak');
+  assert.equal(peakOnly.length, 1);
+  assert.equal(peakOnly[0].id, 'VIO-001');
+  assert.equal(offpeakOnly.length, 1);
+  assert.equal(offpeakOnly[0].id, 'VIO-OFFPEAK');
+  assert.equal(filterViolationsByPeriod(mixed, 'all').length, 2);
+});
+

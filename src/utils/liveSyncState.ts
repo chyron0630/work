@@ -124,3 +124,52 @@ export function formatUpstreamFreshness(
   };
 }
 
+/**
+ * Detects whether a canvas read/capture failure is caused by cross-origin
+ * tainting (SecurityError) on direct third-party HLS streams.
+ */
+export function isCanvasSecurityError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'object' && 'name' in err && (err as { name?: unknown }).name === 'SecurityError') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /SecurityError|tainted|cross-origin/i.test(msg);
+}
+
+/**
+ * Commit-before-display canvas requires pixel readback; if the active source is
+ * a cross-origin tainted direct stream, automatically fall back to live video +
+ * vector overlay so the viewer is never trapped on a black loading screen.
+ */
+export function shouldUseCommitCanvas(
+  delayLockEnabled: boolean,
+  canvasTainted: boolean
+): boolean {
+  return delayLockEnabled && !canvasTainted;
+}
+
+/**
+ * Determines whether repeated in-place HLS live-edge recoveries have failed
+ * and a full HLS instance rebuild is required to unfreeze the stream.
+ */
+export function shouldForceHlsReconnect(
+  consecutiveRecoveries: number,
+  threshold: number = 3
+): boolean {
+  return Number.isFinite(consecutiveRecoveries) && consecutiveRecoveries >= threshold;
+}
+
+/**
+ * Automatically retries live HLS from snapshot fallback only when HLS was
+ * previously reachable in this browser session (avoids polling loops in
+ * geo-blocked environments while healing transient drops for live users).
+ */
+export function shouldAutoRetryHlsFromFallback(
+  hadSuccessfulHls: boolean,
+  hlsStage: HlsConnectionStage
+): boolean {
+  return hadSuccessfulHls && hlsStage === 'fallback-snapshot';
+}
+
+

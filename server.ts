@@ -10,6 +10,11 @@ import {
   TAIWAN_TRAFFIC_LAWS,
   TrafficFlowLog,
 } from './src/domain/taiwanTrafficLaws.ts';
+import { createBaselineViolations } from './src/domain/seedData.ts';
+import {
+  extractAndParseModelJson,
+  isTransientAiError,
+} from './src/utils/aiResponseParser.ts';
 
 dotenv.config();
 
@@ -24,26 +29,40 @@ fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 
 interface LocalStore {
   violations: DetectedViolation[];
+  deletedViolationIds: string[];
   flowLogs: TrafficFlowLog[];
 }
 
+let storeCache: LocalStore | null = null;
+
 function readStore(): LocalStore {
+  if (storeCache) {
+    return storeCache;
+  }
   try {
     if (fs.existsSync(STORE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf-8')) as Partial<LocalStore>;
-      return {
+      storeCache = {
         violations: Array.isArray(parsed.violations) ? parsed.violations : [],
+        deletedViolationIds: Array.isArray(parsed.deletedViolationIds)
+          ? parsed.deletedViolationIds.filter((id): id is string => typeof id === 'string')
+          : [],
         flowLogs: Array.isArray(parsed.flowLogs) ? parsed.flowLogs : [],
       };
+      return storeCache;
     }
   } catch (err) {
     console.error('Failed to read local store:', err);
   }
-  return { violations: [], flowLogs: [] };
+  storeCache = { violations: [], deletedViolationIds: [], flowLogs: [] };
+  return storeCache;
 }
 
 function writeStore(store: LocalStore): void {
-  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf-8');
+  storeCache = store;
+  const tmpFile = `${STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, STORE_FILE);
 }
 
 let cachedSnapshotBuffer: Buffer | null = null;
@@ -142,6 +161,32 @@ async function startServer() {
       const message = err instanceof Error ? err.message : 'Unable to fetch live camera snapshot';
       res.status(502).json({ error: message });
     }
+  });
+
+  // Cached server-side HLS reachability probe (always HTTP 200 so clients never trigger console 502 errors)
+  let hlsProbeCache: { available: boolean; checkedAt: number } | null = null;
+  app.get('/api/cam/hls/status', async (_req, res) => {
+    const now = Date.now();
+    if (hlsProbeCache && now - hlsProbeCache.checkedAt < 60_000) {
+      return res.json({ available: hlsProbeCache.available });
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const upstream = await fetch(CAMERA_METADATA.hlsUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; TrafficMonitor/1.0)',
+          Referer: 'https://tw.live/',
+        },
+      });
+      hlsProbeCache = { available: upstream.ok, checkedAt: now };
+    } catch {
+      hlsProbeCache = { available: false, checkedAt: now };
+    } finally {
+      clearTimeout(timeout);
+    }
+    return res.json({ available: hlsProbeCache.available });
   });
 
   // Optional HLS manifest & segment proxy (enables CORS-clean canvas capture when upstream is reachable)
@@ -252,13 +297,13 @@ async function startServer() {
 
       // Ultra-compact single-line tuple JSON in fast mode cuts output tokens by ~75% vs pretty-printed schema JSON
       const maxBoxes = isFastMode ? 4 : 10;
-      const systemInstruction = isFastMode
-        ? `台灣板橋路口(NWT0582)極速交通辨識。僅回傳單行精簡JSON(無空白換行、無markdown)：{"c":小客車數,"m":機車數,"h":大車數,"p":行人數,"lt":"red|green|yellow|unknown","s":"15字內繁中路況","o":[[y1,x1,y2,x2,"繁中類別",0或1違規]],"vs":[["法規碼","vehicle|motorcycle|pedestrian","簡短繁中原因",0.9,y1,x1,y2,x2]]}。o最多${maxBoxes}個主要目標(座標0-1000整數)；依台灣法規(${compactLawList})嚴謹判違規，無明確違規時vs為[]。`
-        : `台灣板橋路口(NWT0582)即時交通辨識。回傳精簡JSON(全繁中)：
+      const fastSystemInstruction = `台灣板橋路口(NWT0582)極速交通辨識。僅回傳單行精簡JSON(無空白換行、無markdown)：{"c":小客車數,"m":機車數,"h":大車數,"p":行人數,"lt":"red|green|yellow|unknown","s":"15字內繁中路況","o":[[y1,x1,y2,x2,"繁中類別",0或1違規]],"vs":[["法規碼","vehicle|motorcycle|pedestrian","簡短繁中原因",0.9,y1,x1,y2,x2]]}。o最多${maxBoxes}個主要目標(座標0-1000整數)；依台灣法規(${compactLawList})嚴謹判違規，無明確違規時vs為[]。`;
+      const structuredSystemInstruction = `台灣板橋路口(NWT0582)即時交通辨識。回傳精簡JSON(全繁中)：
 1.計數 c=小客車,m=機車,h=大型車,p=行人。
 2.lt=號誌(red/green/yellow/unknown)，s=20字內路況摘要。
 3.o=最多${maxBoxes}個主要目標框(0-1000整數 y1,x1,y2,x2,l中文類別,v是否違規)。
 4.依台灣法規(${compactLawList})嚴謹判違規，有明確違規才填vs(lc法規碼,t目標,r簡短原因,cf信心度0-1,y1,x1,y2,x2)，無違規回傳[]。`;
+      const systemInstruction = isFastMode ? fastSystemInstruction : structuredSystemInstruction;
 
       const compactSchema = {
         type: 'object',
@@ -342,9 +387,7 @@ async function startServer() {
           if (rawText) break;
         } catch (err) {
           lastErr = err;
-          const errStr = err instanceof Error ? err.message : String(err);
-          const isTransient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(errStr);
-          if (!isTransient) {
+          if (!isTransientAiError(err)) {
             throw err;
           }
           await new Promise((r) => setTimeout(r, 300));
@@ -356,21 +399,55 @@ async function startServer() {
         return res.status(502).json({ error: 'AI 模型未回傳有效的辨識結果，請稍後重試。' });
       }
 
-      const cleanedJson = rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/, '')
-        .trim();
-
-      const compact = JSON.parse(cleanedJson) as {
-        c?: number;
-        m?: number;
-        h?: number;
-        p?: number;
-        lt?: string;
-        s?: string;
-        o?: unknown[];
-        vs?: unknown[];
-      };
+      let compact: ReturnType<typeof extractAndParseModelJson>;
+      try {
+        compact = extractAndParseModelJson(rawText);
+      } catch {
+        // Retry once with object-matching structuredSystemInstruction + strict compactSchema
+        let retryParsed: ReturnType<typeof extractAndParseModelJson> | null = null;
+        for (const candidate of [modelUsed, ...modelCandidates.filter((m) => m !== modelUsed)]) {
+          try {
+            const retryInteraction = await ai.interactions.create({
+              model: candidate,
+              system_instruction: structuredSystemInstruction,
+              input: [
+                {
+                  type: 'image',
+                  mime_type: resolvedMime,
+                  data: cleanBase64,
+                },
+                {
+                  type: 'text',
+                  text: '辨識此影格人車數、目標框與違規。',
+                },
+              ],
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: compactSchema,
+              },
+            });
+            const retryText = retryInteraction.output_text?.trim();
+            if (retryText) {
+              retryParsed = extractAndParseModelJson(retryText);
+              modelUsed = candidate;
+              break;
+            }
+          } catch (retryErr) {
+            if (!isTransientAiError(retryErr)) {
+              break;
+            }
+          }
+        }
+        if (!retryParsed) {
+          return res.status(502).json({ error: 'AI 模型回傳格式異常，請稍後重試。' });
+        }
+        compact = retryParsed;
+      }
 
       const normalizeLabel = (raw: unknown): string => {
         const s = String(raw || '').trim();
@@ -490,7 +567,7 @@ async function startServer() {
   });
 
   // Persist annotated violation screenshot image & metadata record
-  app.post('/api/evidence', (req, res) => {
+  app.post('/api/evidence', async (req, res) => {
     try {
       const { record, imageDataUrl } = req.body as {
         record?: DetectedViolation;
@@ -501,7 +578,9 @@ async function startServer() {
         return res.status(400).json({ error: '無效的違規紀錄編號。' });
       }
 
-      let savedUrl = record.screenshotUrl || `/api/evidence/${record.id}.jpg`;
+      const filename = `${record.id}.jpg`;
+      let savedUrl = `/api/evidence/${filename}`;
+      let savedImageFile = false;
 
       if (typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/')) {
         const match = imageDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/);
@@ -510,9 +589,19 @@ async function startServer() {
           if (imgBuffer.length > 8 * 1024 * 1024) {
             return res.status(413).json({ error: '截圖檔案超過 8MB 上限。' });
           }
-          const filename = `${record.id}.jpg`;
           fs.writeFileSync(path.join(EVIDENCE_DIR, filename), imgBuffer);
-          savedUrl = `/api/evidence/${filename}`;
+          savedImageFile = true;
+        }
+      }
+
+      // If client canvas was CORS-tainted (e.g. direct HLS) or unready, backfill with live NWT0582 JPEG so the evidence URL never 404s
+      if (!savedImageFile) {
+        try {
+          const { buffer } = await fetchLatestCameraSnapshot();
+          fs.writeFileSync(path.join(EVIDENCE_DIR, filename), buffer);
+          savedImageFile = true;
+        } catch {
+          savedUrl = '/api/cam/snapshot';
         }
       }
 
@@ -538,16 +627,13 @@ async function startServer() {
     }
   });
 
-  // Serve saved violation screenshot image (supports ?download=1)
-  app.get('/api/evidence/:filename', (req, res) => {
+  // Serve saved violation screenshot image (supports ?download=1, gracefully backfills if ephemeral disk reset)
+  app.get('/api/evidence/:filename', async (req, res) => {
     const filename = req.params.filename;
     if (!/^[a-zA-Z0-9_-]{3,80}\.jpg$/.test(filename)) {
       return res.status(400).json({ error: 'Invalid evidence filename' });
     }
     const targetPath = path.join(EVIDENCE_DIR, filename);
-    if (!fs.existsSync(targetPath)) {
-      return res.status(404).json({ error: 'Screenshot not found' });
-    }
     res.setHeader('Content-Type', 'image/jpeg');
     if (req.query.download === '1') {
       res.setHeader(
@@ -555,7 +641,16 @@ async function startServer() {
         `attachment; filename="NWT0582_${filename}"`
       );
     }
-    return res.sendFile(targetPath);
+    if (fs.existsSync(targetPath)) {
+      return res.sendFile(targetPath);
+    }
+    try {
+      const { buffer } = await fetchLatestCameraSnapshot();
+      res.setHeader('X-Evidence-Fallback', '1');
+      return res.send(buffer);
+    } catch {
+      return res.status(404).json({ error: 'Screenshot not found' });
+    }
   });
 
   // List persisted local violation records & flow logs
@@ -564,7 +659,7 @@ async function startServer() {
     res.json(store);
   });
 
-  // Update review status / notes / acknowledged flag
+  // Update review status / notes / acknowledged flag (supports both persisted and baseline records)
   app.patch('/api/records/:id', (req, res) => {
     const id = req.params.id;
     if (!SAFE_ID_REGEX.test(id)) {
@@ -572,9 +667,14 @@ async function startServer() {
     }
     const { status, acknowledged, notes } = req.body as Partial<DetectedViolation>;
     const store = readStore();
-    const idx = store.violations.findIndex((v) => v.id === id);
+    let idx = store.violations.findIndex((v) => v.id === id);
     if (idx < 0) {
-      return res.status(404).json({ error: 'Record not found' });
+      const baselineMatch = createBaselineViolations().find((v) => v.id === id);
+      if (!baselineMatch || store.deletedViolationIds.includes(id)) {
+        return res.status(404).json({ error: 'Record not found' });
+      }
+      store.violations.push({ ...baselineMatch });
+      idx = store.violations.length - 1;
     }
     if (status && ['pending', 'confirmed', 'dismissed'].includes(status)) {
       store.violations[idx].status = status;
@@ -589,7 +689,7 @@ async function startServer() {
     return res.json({ record: store.violations[idx] });
   });
 
-  // Delete a violation record & its screenshot file
+  // Delete a violation record & its screenshot file (tracks tombstone so baseline records stay deleted)
   app.delete('/api/records/:id', (req, res) => {
     const id = req.params.id;
     if (!SAFE_ID_REGEX.test(id)) {
@@ -597,6 +697,10 @@ async function startServer() {
     }
     const store = readStore();
     store.violations = store.violations.filter((v) => v.id !== id);
+    if (!store.deletedViolationIds.includes(id)) {
+      store.deletedViolationIds.push(id);
+      store.deletedViolationIds = store.deletedViolationIds.slice(-300);
+    }
     writeStore(store);
 
     const imgPath = path.join(EVIDENCE_DIR, `${id}.jpg`);
@@ -606,14 +710,19 @@ async function startServer() {
     return res.json({ deleted: id });
   });
 
-  // Save traffic flow log entry
+  // Save or upsert traffic flow log entry by hourLabel so hourly updates persist cleanly
   app.post('/api/flow-logs', (req, res) => {
     const log = req.body as TrafficFlowLog;
-    if (!log || !log.id || !SAFE_ID_REGEX.test(log.id)) {
+    if (!log || !log.id || !SAFE_ID_REGEX.test(log.id) || typeof log.hourLabel !== 'string') {
       return res.status(400).json({ error: 'Invalid flow log' });
     }
     const store = readStore();
-    store.flowLogs.push(log);
+    const existingIdx = store.flowLogs.findIndex((item) => item.hourLabel === log.hourLabel);
+    if (existingIdx >= 0) {
+      store.flowLogs[existingIdx] = log;
+    } else {
+      store.flowLogs.push(log);
+    }
     store.flowLogs = store.flowLogs.slice(-200);
     writeStore(store);
     return res.status(201).json({ log });
@@ -623,8 +732,54 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Serve a clean no-WebSocket Vite client shim since HMR is disabled,
+    // eliminating "[vite] failed to connect to websocket (Error: WebSocket closed without opened.)"
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   } else {

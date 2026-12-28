@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -44,7 +44,12 @@ const SEVERITY_LABELS: Record<ViolationSeverity, string> = {
 
 function triggerDownload(url: string, filename: string) {
   const link = document.createElement('a');
-  link.href = url.includes('/api/evidence/') ? `${url}?download=1` : url;
+  if (url.includes('/api/evidence/')) {
+    const sep = url.includes('?') ? '&' : '?';
+    link.href = `${url}${sep}download=1`;
+  } else {
+    link.href = url;
+  }
   link.download = filename;
   document.body.appendChild(link);
   link.click();
@@ -77,6 +82,23 @@ export const EvidenceArchiveView: React.FC<EvidenceArchiveViewProps> = ({
       }),
     [violations, query, statusFilter, severityFilter, lawFilter]
   );
+
+  // Keep noteDraft synchronized even when selectedViolation is opened from LiveMonitorView
+  useEffect(() => {
+    setNoteDraft(selectedViolation?.notes ?? '');
+  }, [selectedViolation?.id, selectedViolation?.notes]);
+
+  // Allow closing the inspection modal with the Escape key
+  useEffect(() => {
+    if (!selectedViolation) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onSelectViolation(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedViolation, onSelectViolation]);
 
   const handleOpenDetail = (v: DetectedViolation) => {
     setNoteDraft(v.notes ?? '');
@@ -283,9 +305,15 @@ export const EvidenceArchiveView: React.FC<EvidenceArchiveViewProps> = ({
                       src={item.screenshotUrl}
                       alt={`${item.violationTitle} 違規存證截圖`}
                       referrerPolicy="no-referrer"
-                      onError={() =>
-                        setFailedImages((prev) => ({ ...prev, [item.id]: true }))
-                      }
+                      onError={(e) => {
+                        const target = e.currentTarget;
+                        if (!target.dataset.fallbackApplied && item.screenshotUrl !== '/api/cam/snapshot') {
+                          target.dataset.fallbackApplied = '1';
+                          target.src = '/api/cam/snapshot';
+                          return;
+                        }
+                        setFailedImages((prev) => ({ ...prev, [item.id]: true }));
+                      }}
                       className={`w-full h-full ${
                         item.screenshotUrl.startsWith('/api/evidence/')
                           ? 'object-contain bg-slate-950'
@@ -397,6 +425,11 @@ export const EvidenceArchiveView: React.FC<EvidenceArchiveViewProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="evidence-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              onSelectViolation(null);
+            }
+          }}
           className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto"
         >
           <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full overflow-hidden my-auto">
@@ -431,14 +464,36 @@ export const EvidenceArchiveView: React.FC<EvidenceArchiveViewProps> = ({
             <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 max-h-[80vh] overflow-y-auto">
               {/* Left 7 cols: Full-res Screenshot */}
               <div className="lg:col-span-7 space-y-3">
-                <div className="relative rounded-lg overflow-hidden bg-slate-950 border border-slate-200">
-                  <img
-                    src={selectedViolation.screenshotUrl}
-                    alt={`${selectedViolation.violationTitle} 完整標示截圖`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-auto block"
-                  />
+                <div className="relative rounded-lg overflow-hidden bg-slate-950 border border-slate-200 min-h-[220px]">
+                  {failedImages[selectedViolation.id] ? (
+                    <div className="aspect-video w-full flex flex-col items-center justify-center text-slate-300 bg-slate-900 p-6 text-center gap-2">
+                      <Camera className="w-8 h-8 text-slate-500" aria-hidden="true" />
+                      <span className="text-xs font-medium">
+                        {selectedViolation.cameraId} 存證影像暫時無法載入
+                      </span>
+                    </div>
+                  ) : (
+                    <img
+                      src={selectedViolation.screenshotUrl}
+                      alt={`${selectedViolation.violationTitle} 完整標示截圖`}
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        const target = e.currentTarget;
+                        if (
+                          !target.dataset.fallbackApplied &&
+                          selectedViolation.screenshotUrl !== '/api/cam/snapshot'
+                        ) {
+                          target.dataset.fallbackApplied = '1';
+                          target.src = '/api/cam/snapshot';
+                          return;
+                        }
+                        setFailedImages((prev) => ({ ...prev, [selectedViolation.id]: true }));
+                      }}
+                      className="w-full h-auto block"
+                    />
+                  )}
                   {showOverlay &&
+                    !failedImages[selectedViolation.id] &&
                     !selectedViolation.screenshotUrl.startsWith('/api/evidence/') &&
                     selectedViolation.boxes.length > 0 && (
                       <svg

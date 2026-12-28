@@ -55,6 +55,32 @@ export function computeTotalCounts(counts: TrafficCounts): number {
   );
 }
 
+export type AnalyticsPeriod = 'all' | 'peak' | 'offpeak';
+
+export const PEAK_HOURS_SET = new Set(['07:00', '08:00', '09:00', '17:00', '18:00', '19:00']);
+
+export function extractHourLabelFromTimestamp(timestamp: string): string | null {
+  const match = timestamp.match(/(?:T|\s)(\d{2}):\d{2}/);
+  if (match) {
+    return `${match[1]}:00`;
+  }
+  const bareMatch = timestamp.match(/^(\d{2}):\d{2}/);
+  return bareMatch ? `${bareMatch[1]}:00` : null;
+}
+
+export function filterViolationsByPeriod(
+  violations: DetectedViolation[],
+  period: AnalyticsPeriod
+): DetectedViolation[] {
+  if (period === 'all') return violations;
+  return violations.filter((v) => {
+    const hourLabel = extractHourLabelFromTimestamp(v.timestamp);
+    if (!hourLabel) return period === 'offpeak';
+    const isPeak = PEAK_HOURS_SET.has(hourLabel);
+    return period === 'peak' ? isPeak : !isPeak;
+  });
+}
+
 export function computeCongestionLevel(
   counts: TrafficCounts
 ): 'smooth' | 'moderate' | 'congested' {

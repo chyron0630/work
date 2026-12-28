@@ -1,30 +1,126 @@
 {
   "violations": [
     {
-      "id": "VIO-NWT0582-479647",
+      "id": "VIO-NWT0582-1798445925747-1",
       "cameraId": "NWT0582",
       "cameraName": "中山路1段、新站路",
-      "timestamp": "2026-12-28 06:31:19",
-      "lawCode": "TW-56-1",
-      "article": "道路交通管理處罰條例第56條第1項",
-      "violationTitle": "紅線或交岔路口十公尺內違規停車",
-      "reason": "[警報演練] 依據道路交通管理處罰條例第56條第1項：於中山路1段、新站路口監測到疑似「違規紅線停車」行為（車輛靜止停放於路緣紅線內側、斑馬線上方、槽化線或明顯佔據路口轉角十公尺範圍內。），系統已自動截圖標示並存檔。",
+      "timestamp": "2026-12-28 16:18:45",
+      "lawCode": "TW-60-2-3",
+      "article": "道路交通管理處罰條例第60條第2項第3款",
+      "violationTitle": "不遵守標線指示（佔用機車停等區／跨越槽化線）",
+      "reason": "佔用機車停等區",
+      "targetType": "motorcycle",
+      "severity": "high",
+      "fineRange": "NT$900 – NT$1,800",
+      "penaltyPoints": 0,
+      "confidence": 0.9,
+      "status": "pending",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-1798445925747-1.jpg",
+      "boxes": [
+        {
+          "ymin": 171,
+          "xmin": 0,
+          "ymax": 816,
+          "xmax": 331,
+          "label": "大車",
+          "isViolation": false
+        },
+        {
+          "ymin": 336,
+          "xmin": 683,
+          "ymax": 467,
+          "xmax": 725,
+          "label": "機車",
+          "isViolation": false
+        },
+        {
+          "ymin": 188,
+          "xmin": 610,
+          "ymax": 344,
+          "xmax": 700,
+          "label": "小客車",
+          "isViolation": false
+        },
+        {
+          "ymin": 620,
+          "xmin": 522,
+          "ymax": 866,
+          "xmax": 613,
+          "label": "佔用機車停等區",
+          "isViolation": true,
+          "lawCode": "TW-60-2-3"
+        }
+      ],
+      "countsAtCapture": {
+        "cars": 3,
+        "motorcycles": 3,
+        "heavyVehicles": 1,
+        "pedestrians": 0
+      },
+      "sourceMode": "live-nwt0582",
+      "acknowledged": false
+    },
+    {
+      "id": "VIO-NWT0582-1798445842350-1",
+      "cameraId": "NWT0582",
+      "cameraName": "中山路1段、新站路",
+      "timestamp": "2026-12-28 16:17:22",
+      "lawCode": "TW-60-2-3",
+      "article": "道路交通管理處罰條例第60條第2項第3款",
+      "violationTitle": "不遵守標線指示（佔用機車停等區／跨越槽化線）",
+      "reason": "佔用機車停等區",
       "targetType": "vehicle",
       "severity": "high",
-      "fineRange": "NT$600 – NT$1,200",
+      "fineRange": "NT$900 – NT$1,800",
+      "penaltyPoints": 0,
+      "confidence": 0.9,
+      "status": "pending",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-1798445842350-1.jpg",
+      "boxes": [
+        {
+          "ymin": 536,
+          "xmin": 23,
+          "ymax": 962,
+          "xmax": 416,
+          "label": "佔用機車停等區",
+          "isViolation": true,
+          "lawCode": "TW-60-2-3"
+        }
+      ],
+      "countsAtCapture": {
+        "cars": 8,
+        "motorcycles": 12,
+        "heavyVehicles": 0,
+        "pedestrians": 5
+      },
+      "sourceMode": "live-nwt0582",
+      "acknowledged": false
+    },
+    {
+      "id": "VIO-NWT0582-562726",
+      "cameraId": "NWT0582",
+      "cameraName": "中山路1段、新站路",
+      "timestamp": "2026-12-28 07:56:02",
+      "lawCode": "TW-48-1-2",
+      "article": "道路交通管理處罰條例第48條第1項第2款",
+      "violationTitle": "未依標誌標線號誌指示轉彎（違規未兩段式左轉／禁左）",
+      "reason": "[警報演練] 依據道路交通管理處罰條例第48條第1項第2款：於中山路1段、新站路口監測到疑似「違規轉彎」行為（機車於設有機慢車兩段式左轉標誌路口直接內側左轉，或汽車自外側車道直接跨越車流左轉。），系統已自動截圖標示並存檔。",
+      "targetType": "motorcycle",
+      "severity": "high",
+      "fineRange": "NT$600 – NT$1,800",
       "penaltyPoints": 0,
       "confidence": 0.93,
-      "status": "confirmed",
-      "screenshotUrl": "/api/evidence/VIO-NWT0582-479647.jpg",
+      "status": "pending",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-562726.jpg",
       "boxes": [
         {
           "ymin": 440,
           "xmin": 320,
           "ymax": 685,
           "xmax": 575,
-          "label": "違規紅線停車",
+          "label": "違規轉彎",
           "isViolation": true,
-          "lawCode": "TW-56-1"
+          "lawCode": "TW-48-1-2"
         },
         {
           "ymin": 495,
@@ -36,15 +132,190 @@
         }
       ],
       "countsAtCapture": {
-        "cars": 8,
-        "motorcycles": 15,
-        "heavyVehicles": 1,
-        "pedestrians": 6
+        "cars": 1,
+        "motorcycles": 12,
+        "heavyVehicles": 0,
+        "pedestrians": 1
       },
       "sourceMode": "simulation",
-      "acknowledged": true,
-      "notes": ""
+      "acknowledged": false
+    },
+    {
+      "id": "VIO-NWT0582-1798443666038-1",
+      "cameraId": "NWT0582",
+      "cameraName": "中山路1段、新站路",
+      "timestamp": "2026-12-28 15:41:06",
+      "lawCode": "TW-60-2-3",
+      "article": "道路交通管理處罰條例第60條第2項第3款",
+      "violationTitle": "不遵守標線指示（佔用機車停等區／跨越槽化線）",
+      "reason": "佔用機車停等區",
+      "targetType": "motorcycle",
+      "severity": "high",
+      "fineRange": "NT$900 – NT$1,800",
+      "penaltyPoints": 0,
+      "confidence": 0.9,
+      "status": "pending",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-1798443666038-1.jpg",
+      "boxes": [
+        {
+          "ymin": 372,
+          "xmin": 714,
+          "ymax": 534,
+          "xmax": 758,
+          "label": "行人",
+          "isViolation": false
+        },
+        {
+          "ymin": 125,
+          "xmin": 0,
+          "ymax": 268,
+          "xmax": 81,
+          "label": "大車",
+          "isViolation": false
+        },
+        {
+          "ymin": 178,
+          "xmin": 574,
+          "ymax": 233,
+          "xmax": 622,
+          "label": "小客車",
+          "isViolation": false
+        },
+        {
+          "ymin": 518,
+          "xmin": 460,
+          "ymax": 735,
+          "xmax": 528,
+          "label": "佔用機車停等區",
+          "isViolation": true,
+          "lawCode": "TW-60-2-3"
+        }
+      ],
+      "countsAtCapture": {
+        "cars": 2,
+        "motorcycles": 7,
+        "heavyVehicles": 1,
+        "pedestrians": 15
+      },
+      "sourceMode": "live-nwt0582",
+      "acknowledged": false
+    },
+    {
+      "id": "VIO-NWT0582-1798443634624-1",
+      "cameraId": "NWT0582",
+      "cameraName": "中山路1段、新站路",
+      "timestamp": "2026-12-28 15:40:34",
+      "lawCode": "TW-60-2-3",
+      "article": "道路交通管理處罰條例第60條第2項第3款",
+      "violationTitle": "不遵守標線指示（佔用機車停等區／跨越槽化線）",
+      "reason": "佔用機車停等區",
+      "targetType": "motorcycle",
+      "severity": "high",
+      "fineRange": "NT$900 – NT$1,800",
+      "penaltyPoints": 0,
+      "confidence": 0.9,
+      "status": "pending",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-1798443634624-1.jpg",
+      "boxes": [
+        {
+          "ymin": 301,
+          "xmin": 330,
+          "ymax": 453,
+          "xmax": 475,
+          "label": "小客車",
+          "isViolation": false
+        },
+        {
+          "ymin": 184,
+          "xmin": 547,
+          "ymax": 267,
+          "xmax": 614,
+          "label": "小客車",
+          "isViolation": false
+        },
+        {
+          "ymin": 128,
+          "xmin": 0,
+          "ymax": 268,
+          "xmax": 82,
+          "label": "大車",
+          "isViolation": false
+        },
+        {
+          "ymin": 518,
+          "xmin": 452,
+          "ymax": 771,
+          "xmax": 529,
+          "label": "佔用機車停等區",
+          "isViolation": true,
+          "lawCode": "TW-60-2-3"
+        }
+      ],
+      "countsAtCapture": {
+        "cars": 3,
+        "motorcycles": 8,
+        "heavyVehicles": 1,
+        "pedestrians": 9
+      },
+      "sourceMode": "live-nwt0582",
+      "acknowledged": false
     }
   ],
-  "flowLogs": []
+  "deletedViolationIds": [
+    "VIO-BACKFILL-TEST-999"
+  ],
+  "flowLogs": [
+    {
+      "id": "baseline-20261228-15",
+      "cameraId": "NWT0582",
+      "timestamp": "2026-12-28T15:00:00+08:00",
+      "hourLabel": "15:00",
+      "cars": 836,
+      "motorcycles": 2014,
+      "heavyVehicles": 114,
+      "pedestrians": 862,
+      "totalVolume": 3826,
+      "violationCount": 3,
+      "congestionLevel": "smooth"
+    },
+    {
+      "id": "baseline-20261228-07",
+      "cameraId": "NWT0582",
+      "timestamp": "2026-12-28T07:00:00+08:00",
+      "hourLabel": "07:00",
+      "cars": 147,
+      "motorcycles": 344,
+      "heavyVehicles": 24,
+      "pedestrians": 100,
+      "totalVolume": 615,
+      "violationCount": 2,
+      "congestionLevel": "smooth"
+    },
+    {
+      "id": "baseline-20261228-08",
+      "cameraId": "NWT0582",
+      "timestamp": "2026-12-28T08:00:00+08:00",
+      "hourLabel": "08:00",
+      "cars": 234,
+      "motorcycles": 543,
+      "heavyVehicles": 39,
+      "pedestrians": 186,
+      "totalVolume": 1002,
+      "violationCount": 3,
+      "congestionLevel": "smooth"
+    },
+    {
+      "id": "baseline-20261228-16",
+      "cameraId": "NWT0582",
+      "timestamp": "2026-12-28T16:00:00+08:00",
+      "hourLabel": "16:00",
+      "cars": 535,
+      "motorcycles": 760,
+      "heavyVehicles": 44,
+      "pedestrians": 532,
+      "totalVolume": 1871,
+      "violationCount": 4,
+      "congestionLevel": "smooth"
+    }
+  ]
 }
