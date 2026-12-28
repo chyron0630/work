@@ -62,3 +62,51 @@ export function isModelUnavailableError(err: unknown): boolean {
   );
 }
 
+export interface RateLimitInfo {
+  isRateLimit: boolean;
+  isDailyQuota: boolean;
+  retryAfterSec: number | null;
+  modelName: string | null;
+}
+
+/**
+ * Parses Gemini 429 / RESOURCE_EXHAUSTED errors to distinguish daily quota
+ * exhaustion (e.g. Free Tier 20 req/day) from short per-minute throttling.
+ */
+export function parseRateLimitInfo(err: unknown): RateLimitInfo {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const isRateLimit =
+    /\b429\b|RESOURCE_EXHAUSTED|rate limit exceeded|quota exceeded|too many requests/i.test(msg);
+
+  if (!isRateLimit) {
+    return { isRateLimit: false, isDailyQuota: false, retryAfterSec: null, modelName: null };
+  }
+
+  let retryAfterSec: number | null = null;
+  const hmsMatch = msg.match(
+    /(?:retry in|retryDelay["':\s]+)\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:(\d+(?:\.\d+)?)\s*s)?/i
+  );
+  if (hmsMatch && (hmsMatch[1] || hmsMatch[2] || hmsMatch[3])) {
+    const hours = Number(hmsMatch[1] || 0);
+    const mins = Number(hmsMatch[2] || 0);
+    const secs = Math.ceil(Number(hmsMatch[3] || 0));
+    const total = hours * 3600 + mins * 60 + secs;
+    if (total > 0) {
+      retryAfterSec = total;
+    }
+  }
+
+  const isDailyQuota =
+    /per day|daily|free tier/i.test(msg) || (retryAfterSec !== null && retryAfterSec >= 600);
+
+  const modelMatch = msg.match(/for model\s+([a-zA-Z0-9._-]+)/i);
+  const modelName = modelMatch ? modelMatch[1] : null;
+
+  return {
+    isRateLimit: true,
+    isDailyQuota,
+    retryAfterSec,
+    modelName,
+  };
+}
+

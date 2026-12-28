@@ -16,6 +16,7 @@ import {
   extractAndParseModelJson,
   isModelUnavailableError,
   isTransientAiError,
+  parseRateLimitInfo,
 } from './src/utils/aiResponseParser.js';
 
 dotenv.config();
@@ -150,6 +151,9 @@ async function fetchLatestCameraSnapshot(): Promise<{
 }
 
 let sharedGeminiClient: GoogleGenAI | null = null;
+let cachedApiKeyFingerprint = '';
+const modelCooldownUntil = new Map<string, { untilMs: number; isDailyQuota: boolean; retryAfterSec: number; message: string }>();
+let lastRateLimitLogAt = 0;
 
 function resolveGeminiApiKey(): string | null {
   const raw = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
@@ -165,13 +169,46 @@ function getGeminiClient(): GoogleGenAI {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY_MISSING');
   }
-  if (!sharedGeminiClient) {
+  const fingerprint = `${apiKey.slice(0, 6)}:${apiKey.slice(-4)}:${apiKey.length}`;
+  if (!sharedGeminiClient || cachedApiKeyFingerprint !== fingerprint) {
     sharedGeminiClient = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
+    cachedApiKeyFingerprint = fingerprint;
+    modelCooldownUntil.clear();
   }
   return sharedGeminiClient;
+}
+
+function setModelCooldown(model: string, err: unknown): void {
+  const info = parseRateLimitInfo(err);
+  if (!info.isRateLimit) return;
+  const rawRetrySec = info.retryAfterSec ?? (info.isDailyQuota ? 3600 : 30);
+  // Cap in-memory server cooldown to 10 minutes so upgrading a key or quota reset recovers smoothly
+  const cooldownMs = Math.min(10 * 60 * 1000, Math.max(20_000, rawRetrySec * 1000));
+  const msg = err instanceof Error ? err.message : String(err);
+  modelCooldownUntil.set(model, {
+    untilMs: Date.now() + cooldownMs,
+    isDailyQuota: info.isDailyQuota,
+    retryAfterSec: rawRetrySec,
+    message: msg,
+  });
+}
+
+function getActiveCooldown(model: string, bypassShortCooldown: boolean): { untilMs: number; isDailyQuota: boolean; retryAfterSec: number; message: string } | null {
+  const entry = modelCooldownUntil.get(model);
+  if (!entry) return null;
+  const now = Date.now();
+  if (now >= entry.untilMs) {
+    modelCooldownUntil.delete(model);
+    return null;
+  }
+  if (bypassShortCooldown && !entry.isDailyQuota) {
+    modelCooldownUntil.delete(model);
+    return null;
+  }
+  return entry;
 }
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -299,14 +336,16 @@ export function createApiApp(): Express {
   app.post('/api/analyze-frame', async (req, res) => {
     const startedAt = Date.now();
     try {
-      const { imageBase64, mimeType, enabledLawCodes, mode } = req.body as {
+      const { imageBase64, mimeType, enabledLawCodes, mode, manual } = req.body as {
         imageBase64?: string;
         mimeType?: string;
         enabledLawCodes?: string[];
         mode?: 'fast' | 'accurate';
+        manual?: boolean;
       };
 
       const isFastMode = mode !== 'accurate';
+      const isManualTrigger = Boolean(manual);
 
       let cleanBase64 = '';
       let resolvedMime = mimeType || 'image/jpeg';
@@ -398,9 +437,16 @@ export function createApiApp(): Express {
       let rawText: string | undefined;
       let modelUsed: string = modelCandidates[0];
       let lastErr: unknown = null;
-      let interactionsUnsupported = false;
+      let usedGenerateContentFallback = false;
+      let shouldTryFallbackModels = false;
 
       for (const candidate of modelCandidates) {
+        const activeCooldown = getActiveCooldown(candidate, isManualTrigger);
+        if (activeCooldown) {
+          lastErr = new Error(activeCooldown.message);
+          shouldTryFallbackModels = true;
+          continue;
+        }
         try {
           const interaction = await ai.interactions.create({
             model: candidate,
@@ -427,8 +473,14 @@ export function createApiApp(): Express {
           if (rawText) break;
         } catch (err) {
           lastErr = err;
+          const rateInfo = parseRateLimitInfo(err);
+          if (rateInfo.isRateLimit) {
+            setModelCooldown(candidate, err);
+            shouldTryFallbackModels = true;
+            continue;
+          }
           if (isModelUnavailableError(err)) {
-            interactionsUnsupported = true;
+            shouldTryFallbackModels = true;
             continue;
           }
           if (!isTransientAiError(err)) {
@@ -438,10 +490,15 @@ export function createApiApp(): Express {
         }
       }
 
-      // Fallback for external deployments (e.g. Vercel) whose public API key uses standard GA models
-      if (!rawText && (interactionsUnsupported || isModelUnavailableError(lastErr))) {
-        const publicFallbackModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
+      // Fallback for external deployments (e.g. Vercel) or when primary models are rate-limited/unavailable
+      if (!rawText && (shouldTryFallbackModels || isModelUnavailableError(lastErr))) {
+        const publicFallbackModels = ['gemini-2.5-flash-lite', 'gemini-2.5-flash'] as const;
         for (const fallbackModel of publicFallbackModels) {
+          const activeCooldown = getActiveCooldown(fallbackModel, isManualTrigger);
+          if (activeCooldown) {
+            lastErr = new Error(activeCooldown.message);
+            continue;
+          }
           try {
             const genResp = await ai.models.generateContent({
               model: fallbackModel,
@@ -461,9 +518,14 @@ export function createApiApp(): Express {
             });
             rawText = genResp.text?.trim();
             modelUsed = fallbackModel;
+            usedGenerateContentFallback = true;
             if (rawText) break;
           } catch (fbErr) {
             lastErr = fbErr;
+            if (parseRateLimitInfo(fbErr).isRateLimit) {
+              setModelCooldown(fallbackModel, fbErr);
+              continue;
+            }
             if (!isModelUnavailableError(fbErr) && !isTransientAiError(fbErr)) {
               throw fbErr;
             }
@@ -481,7 +543,7 @@ export function createApiApp(): Express {
         compact = extractAndParseModelJson(rawText);
       } catch {
         let retryParsed: ReturnType<typeof extractAndParseModelJson> | null = null;
-        if (interactionsUnsupported) {
+        if (usedGenerateContentFallback) {
           try {
             const retryResp = await ai.models.generateContent({
               model: modelUsed,
@@ -655,11 +717,30 @@ export function createApiApp(): Express {
       const message = err instanceof Error ? err.message : String(err);
       if (message === 'GEMINI_API_KEY_MISSING') {
         return res.status(503).json({
+          code: 'API_KEY_MISSING',
           error: '尚未設定 GEMINI_API_KEY，請於部署平台（如 Vercel Environment Variables 或 AI Studio Secrets）設定金鑰。',
+        });
+      }
+      const rateInfo = parseRateLimitInfo(err);
+      if (rateInfo.isRateLimit) {
+        const now = Date.now();
+        if (now - lastRateLimitLogAt > 60_000) {
+          lastRateLimitLogAt = now;
+          console.warn('Gemini rate limit reached (throttled log):', message);
+        }
+        const retrySec = rateInfo.retryAfterSec ?? (rateInfo.isDailyQuota ? 3600 : 30);
+        res.setHeader('Retry-After', String(retrySec));
+        return res.status(429).json({
+          code: rateInfo.isDailyQuota ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+          retryAfterSec: retrySec,
+          error: rateInfo.isDailyQuota
+            ? 'Gemini API 免費額度今日已達上限，系統已暫停連續 AI 辨識（即時路口畫面不受影響）。請於 AI Studio「Settings > Secrets」或部署平台切換付費 API 金鑰，或稍後手動點擊「立即單幀辨識」。'
+            : `Gemini API 請求過於頻繁，系統將於 ${Math.min(60, Math.max(15, retrySec))} 秒後自動重試。`,
         });
       }
       console.error('Gemini frame analysis failed:', message);
       return res.status(502).json({
+        code: 'UPSTREAM_ERROR',
         error: `AI 辨識服務發生錯誤：${message}`,
       });
     }

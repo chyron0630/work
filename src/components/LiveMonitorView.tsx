@@ -283,7 +283,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [trackingModeLabel, setTrackingModeLabel] = useState<string>('等待首幀辨識完成');
   const [trackedObjectCount, setTrackedObjectCount] = useState<number>(0);
   const [speedMode, setSpeedMode] = useState<AnalysisSpeedMode>('fast');
-  const [syncIntervalSec, setSyncIntervalSec] = useState<number>(2);
+  const [syncIntervalSec, setSyncIntervalSec] = useState<number>(5);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [syncedFramesCount, setSyncedFramesCount] = useState(0);
   const [skippedFramesCount, setSkippedFramesCount] = useState(0);
@@ -321,6 +321,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const snapshotLoadedRef = useRef(false);
   const inFlightRef = useRef(false);
   const consecutiveErrorsRef = useRef(0);
+  const retryBackoffMsRef = useRef(0);
   const recentLawAlertRef = useRef<Record<string, number>>({});
   const lastFrameSignatureRef = useRef<number[] | null>(null);
   const lastLatencyMsRef = useRef<number | null>(null);
@@ -1245,6 +1246,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               mimeType: 'image/jpeg',
               enabledLawCodes,
               mode: speedMode,
+              manual: manualTrigger,
             }),
           });
           rawBody = await response.text();
@@ -1252,17 +1254,43 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           window.clearTimeout(reqTimeout);
         }
 
-        let data: (AiAnalysisResponse & { error?: string }) | null = null;
+        let data:
+          | (AiAnalysisResponse & { error?: string; code?: string; retryAfterSec?: number })
+          | null = null;
         try {
-          data = JSON.parse(rawBody) as AiAnalysisResponse & { error?: string };
+          data = JSON.parse(rawBody) as AiAnalysisResponse & {
+            error?: string;
+            code?: string;
+            retryAfterSec?: number;
+          };
         } catch {
           data = null;
+        }
+        if (response.status === 429 || data?.code === 'QUOTA_EXHAUSTED' || data?.code === 'RATE_LIMITED') {
+          const isQuotaExhausted =
+            data?.code === 'QUOTA_EXHAUSTED' ||
+            (typeof data?.retryAfterSec === 'number' && data.retryAfterSec >= 600);
+          if (isQuotaExhausted) {
+            retryBackoffMsRef.current = 0;
+            setLiveSyncEnabled(false);
+          } else {
+            const retrySec = typeof data?.retryAfterSec === 'number' ? data.retryAfterSec : 25;
+            retryBackoffMsRef.current = Math.min(120_000, Math.max(15_000, retrySec * 1000));
+          }
+          setAnalysisError(
+            data?.error ||
+              (isQuotaExhausted
+                ? 'Gemini API 免費額度今日已達上限，已自動暫停連續辨識（即時路口畫面仍持續播放）。'
+                : 'Gemini API 請求過於頻繁，系統已放慢重試頻率。')
+          );
+          return;
         }
         if (!response.ok || !data || !data.result) {
           throw new Error(data?.error || `辨識服務暫時忙碌 (HTTP ${response.status})，系統將自動重試`);
         }
 
         consecutiveErrorsRef.current = 0;
+        retryBackoffMsRef.current = 0;
         setAnalysisError(null);
         const measuredLatency = typeof data.latencyMs === 'number' ? data.latencyMs : 1500;
         if (typeof data.latencyMs === 'number') {
@@ -1499,12 +1527,23 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         if (!cancelled) {
           const targetCadenceMs = clampSyncIntervalSec(syncIntervalSec) * 1000;
           const elapsed = Date.now() - cycleStartedAt;
+          const errorBackoffMs =
+            retryBackoffMsRef.current > 0
+              ? retryBackoffMsRef.current
+              : consecutiveErrorsRef.current >= 2
+              ? Math.min(30_000, consecutiveErrorsRef.current * 5000)
+              : 0;
           // Rapidly acquire the 2nd keyframe in moving-video mode so lookahead playback starts immediately
           const needInitialCushion =
-            frameBufferRef.current.length > 0 && keyframesRef.current.length < 2;
-          const nextDelay = needInitialCushion
-            ? 350
-            : Math.max(150, targetCadenceMs - elapsed);
+            errorBackoffMs === 0 &&
+            frameBufferRef.current.length > 0 &&
+            keyframesRef.current.length < 2;
+          const nextDelay =
+            errorBackoffMs > 0
+              ? errorBackoffMs
+              : needInitialCushion
+              ? 350
+              : Math.max(150, targetCadenceMs - elapsed);
           scheduleCycle(nextDelay);
         }
       }, delayMs);
@@ -1709,10 +1748,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         ? `辨識完畢釋出 (-${(activeDelayReadoutMs / 1000).toFixed(1)}s)`
         : '辨識完畢同步釋出'
       : effectiveDelayLock
-      ? analysisError
+      ? !liveSyncEnabled
+        ? '即時畫面（AI 已暫停）'
+        : analysisError
         ? '即時畫面（AI 待重試）'
-        : !liveSyncEnabled
-        ? '即時畫面（AI 暫停）'
         : firstScanTimedOut
         ? '即時畫面（背景辨識中）'
         : '首幀 AI 辨識同步中'

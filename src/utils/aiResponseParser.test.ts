@@ -4,6 +4,7 @@ import {
   extractAndParseModelJson,
   isModelUnavailableError,
   isTransientAiError,
+  parseRateLimitInfo,
 } from './aiResponseParser';
 
 test('extractAndParseModelJson parses clean JSON, fenced markdown, and prose-wrapped JSON', () => {
@@ -56,4 +57,27 @@ test('isModelUnavailableError detects 404/unsupported model errors for GA fallba
     isModelUnavailableError(new Error('429 RESOURCE_EXHAUSTED: quota exceeded')),
     false
   );
+});
+
+test('parseRateLimitInfo distinguishes Free Tier daily quota exhaustion from short RPM limits', () => {
+  const daily = parseRateLimitInfo(
+    new Error(
+      '429 Rate limit exceeded for model gemini-helium (limit: 20 requests per day on Free Tier). Please retry in 15h14m23s or upgrade your tier.'
+    )
+  );
+  assert.equal(daily.isRateLimit, true);
+  assert.equal(daily.isDailyQuota, true);
+  assert.equal(daily.retryAfterSec, 15 * 3600 + 14 * 60 + 23);
+  assert.equal(daily.modelName, 'gemini-helium');
+
+  const rpm = parseRateLimitInfo(
+    new Error('429 RESOURCE_EXHAUSTED: Too many requests. Please retry in 35s.')
+  );
+  assert.equal(rpm.isRateLimit, true);
+  assert.equal(rpm.isDailyQuota, false);
+  assert.equal(rpm.retryAfterSec, 35);
+
+  const nonRate = parseRateLimitInfo(new Error('503 UNAVAILABLE'));
+  assert.equal(nonRate.isRateLimit, false);
+  assert.equal(nonRate.isDailyQuota, false);
 });
