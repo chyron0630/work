@@ -1,0 +1,222 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'chyron0630@gmail.com'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidViolationRecord(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'cameraId',
+        'cameraName',
+        'capturedAtText',
+        'lawCode',
+        'article',
+        'violationTitle',
+        'reason',
+        'targetType',
+        'severity',
+        'fineRange',
+        'penaltyPoints',
+        'confidence',
+        'status',
+        'screenshotUrl',
+        'sourceMode',
+        'acknowledged',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'cameraId',
+        'cameraName',
+        'capturedAtText',
+        'lawCode',
+        'article',
+        'violationTitle',
+        'reason',
+        'targetType',
+        'severity',
+        'fineRange',
+        'penaltyPoints',
+        'confidence',
+        'status',
+        'screenshotUrl',
+        'sourceMode',
+        'acknowledged',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.cameraId is string && data.cameraId.size() >= 1 && data.cameraId.size() <= 32 && data.cameraId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.cameraName is string && data.cameraName.size() >= 1 && data.cameraName.size() <= 120
+      && data.capturedAtText is string && data.capturedAtText.size() >= 1 && data.capturedAtText.size() <= 40
+      && data.lawCode is string && data.lawCode.size() >= 2 && data.lawCode.size() <= 24 && data.lawCode.matches('^TW-[0-9\\-]+$')
+      && data.article is string && data.article.size() >= 1 && data.article.size() <= 120
+      && data.violationTitle is string && data.violationTitle.size() >= 1 && data.violationTitle.size() <= 160
+      && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 600
+      && data.targetType in ['vehicle', 'motorcycle', 'pedestrian']
+      && data.severity in ['critical', 'high', 'medium']
+      && data.fineRange is string && data.fineRange.size() >= 1 && data.fineRange.size() <= 64
+      && data.penaltyPoints is int && data.penaltyPoints >= 0 && data.penaltyPoints <= 12
+      && data.confidence is number && data.confidence >= 0 && data.confidence <= 1
+      && data.status in ['pending', 'confirmed', 'dismissed']
+      && data.screenshotUrl is string && data.screenshotUrl.size() >= 1 && data.screenshotUrl.size() <= 300
+      && data.sourceMode in ['live-nwt0582', 'upload', 'simulation']
+      && data.acknowledged is bool
+      && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTrafficFlowSnapshot(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'cameraId',
+        'hourLabel',
+        'cars',
+        'motorcycles',
+        'heavyVehicles',
+        'pedestrians',
+        'totalVolume',
+        'violationCount',
+        'congestionLevel',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'cameraId',
+        'hourLabel',
+        'cars',
+        'motorcycles',
+        'heavyVehicles',
+        'pedestrians',
+        'totalVolume',
+        'violationCount',
+        'congestionLevel',
+        'createdAt'
+      ])
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.cameraId is string && data.cameraId.size() >= 1 && data.cameraId.size() <= 32 && data.cameraId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.hourLabel is string && data.hourLabel.size() >= 1 && data.hourLabel.size() <= 16
+      && data.cars is int && data.cars >= 0 && data.cars <= 10000
+      && data.motorcycles is int && data.motorcycles >= 0 && data.motorcycles <= 10000
+      && data.heavyVehicles is int && data.heavyVehicles >= 0 && data.heavyVehicles <= 10000
+      && data.pedestrians is int && data.pedestrians >= 0 && data.pedestrians <= 10000
+      && data.totalVolume is int && data.totalVolume >= 0 && data.totalVolume <= 40000
+      && data.violationCount is int && data.violationCount >= 0 && data.violationCount <= 1000
+      && data.congestionLevel in ['smooth', 'moderate', 'congested']
+      && data.createdAt is timestamp;
+    }
+
+    // Violations archive collection
+    match /violations/{violationId} {
+      allow get: if isVerifiedUser() && isValidId(violationId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(violationId)
+        && isValidViolationRecord(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(violationId)
+        && isValidViolationRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().cameraId == existing().cameraId
+        && incoming().lawCode == existing().lawCode
+        && incoming().screenshotUrl == existing().screenshotUrl
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Operator alert acknowledgement or review note update
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged', 'notes', 'updatedAt'])
+          )
+          ||
+          // Action 2: Operator adjudication from pending -> confirmed/dismissed (terminal state locking)
+          (
+            existing().ownerId == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status in ['confirmed', 'dismissed']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acknowledged', 'notes', 'updatedAt'])
+          )
+          ||
+          // Action 3: Verified admin override for correcting adjudication status
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acknowledged', 'notes', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(violationId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Historical traffic flow snapshots (append-only telemetry)
+    match /trafficFlowLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidTrafficFlowSnapshot(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() && isValidId(logId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+    }
+  }
+}

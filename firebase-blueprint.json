@@ -1,0 +1,204 @@
+{
+  "entities": {
+    "ViolationRecord": {
+      "title": "ViolationRecord",
+      "description": "Persisted Taiwan traffic violation record captured from camera NWT0582 or test feeds with legal citation and screenshot path.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated operator UID who archived this violation record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cameraId": {
+          "type": "string",
+          "description": "Camera identifier such as NWT0582.",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cameraName": {
+          "type": "string",
+          "description": "Human-readable intersection location.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "capturedAtText": {
+          "type": "string",
+          "description": "Display timestamp string in Taiwan local time.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "lawCode": {
+          "type": "string",
+          "description": "Taiwan traffic regulation code.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^TW-[0-9\\-]+$"
+        },
+        "article": {
+          "type": "string",
+          "description": "Statutory article text under Taiwan Road Traffic Management and Penalty Act.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "violationTitle": {
+          "type": "string",
+          "description": "Violation title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "reason": {
+          "type": "string",
+          "description": "Specific observable violation reason annotated on the evidence screenshot.",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["vehicle", "motorcycle", "pedestrian"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium"]
+        },
+        "fineRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "penaltyPoints": {
+          "type": "integer"
+        },
+        "confidence": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "dismissed"]
+        },
+        "screenshotUrl": {
+          "type": "string",
+          "description": "Relative API URL to the saved annotated JPEG evidence file.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "sourceMode": {
+          "type": "string",
+          "enum": ["live-nwt0582", "upload", "simulation"]
+        },
+        "acknowledged": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "cameraId",
+        "cameraName",
+        "capturedAtText",
+        "lawCode",
+        "article",
+        "violationTitle",
+        "reason",
+        "targetType",
+        "severity",
+        "fineRange",
+        "penaltyPoints",
+        "confidence",
+        "status",
+        "screenshotUrl",
+        "sourceMode",
+        "acknowledged",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrafficFlowSnapshot": {
+      "title": "TrafficFlowSnapshot",
+      "description": "Periodic traffic volume count and congestion telemetry log for NWT0582.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cameraId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hourLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "cars": {
+          "type": "integer"
+        },
+        "motorcycles": {
+          "type": "integer"
+        },
+        "heavyVehicles": {
+          "type": "integer"
+        },
+        "pedestrians": {
+          "type": "integer"
+        },
+        "totalVolume": {
+          "type": "integer"
+        },
+        "violationCount": {
+          "type": "integer"
+        },
+        "congestionLevel": {
+          "type": "string",
+          "enum": ["smooth", "moderate", "congested"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "cameraId",
+        "hourLabel",
+        "cars",
+        "motorcycles",
+        "heavyVehicles",
+        "pedestrians",
+        "totalVolume",
+        "violationCount",
+        "congestionLevel",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/violations/{violationId}": {
+      "schema": { "$ref": "#/entities/ViolationRecord" },
+      "description": "Operator-scoped traffic violation evidence records with legal citations and review statuses."
+    },
+    "/trafficFlowLogs/{logId}": {
+      "schema": { "$ref": "#/entities/TrafficFlowSnapshot" },
+      "description": "Operator-scoped traffic volume counts captured from live AI scans for analytics."
+    }
+  }
+}

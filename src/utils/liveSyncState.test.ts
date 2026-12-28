@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clampSyncIntervalSec,
+  computeFrameSignatureDelta,
+  formatLatencyLabel,
+  getCaptureParamsForMode,
+  isDuplicateLiveViolation,
+} from './liveSyncState';
+
+test('clampSyncIntervalSec snaps to supported live sync cadences including 2s', () => {
+  assert.equal(clampSyncIntervalSec(1), 2);
+  assert.equal(clampSyncIntervalSec(2), 2);
+  assert.equal(clampSyncIntervalSec(3), 3);
+  assert.equal(clampSyncIntervalSec(5), 5);
+  assert.equal(clampSyncIntervalSec(7), 8);
+  assert.equal(clampSyncIntervalSec(30), 15);
+  assert.equal(clampSyncIntervalSec(Number.NaN), 3);
+});
+
+test('getCaptureParamsForMode returns lower resolution for fast mode and higher for accurate mode', () => {
+  const fast = getCaptureParamsForMode('fast');
+  const accurate = getCaptureParamsForMode('accurate');
+  assert.ok(fast.maxWidth < accurate.maxWidth);
+  assert.ok(fast.quality < accurate.quality);
+});
+
+test('computeFrameSignatureDelta detects identical vs changed frames', () => {
+  assert.equal(computeFrameSignatureDelta([100, 120, 80], [100, 120, 80]), 0);
+  assert.equal(computeFrameSignatureDelta([100, 120, 80], [110, 130, 90]), 10);
+  assert.equal(computeFrameSignatureDelta(null, [100, 120]), 255);
+});
+
+test('isDuplicateLiveViolation prevents alert spam during continuous live sync', () => {
+  const now = 100_000;
+  const recent = { 'TW-56-1': 90_000, 'TW-44-2': 60_000 };
+  assert.equal(isDuplicateLiveViolation('TW-56-1', recent, now, 25_000), true);
+  assert.equal(isDuplicateLiveViolation('TW-44-2', recent, now, 25_000), false);
+  assert.equal(isDuplicateLiveViolation('TW-53-1', recent, now, 25_000), false);
+});
+
+test('formatLatencyLabel formats milliseconds and seconds cleanly', () => {
+  assert.equal(formatLatencyLabel(null), '--');
+  assert.equal(formatLatencyLabel(740), '740 ms');
+  assert.equal(formatLatencyLabel(1450), '1.5 秒');
+});

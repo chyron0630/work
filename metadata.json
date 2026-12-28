@@ -1,0 +1,6 @@
+{
+  "name": "新北交通違規辨識與流量分析系統 NWT0582",
+  "description": "結合即時路口影像（新北市板橋區中山路1段、新站路 NWT0582）與 AI 視覺辨識，依據台灣道路交通管理處罰條例自動偵測人車違規、截圖標示存檔、即時警報與後台交通數據分析。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

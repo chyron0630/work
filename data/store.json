@@ -1,0 +1,50 @@
+{
+  "violations": [
+    {
+      "id": "VIO-NWT0582-479647",
+      "cameraId": "NWT0582",
+      "cameraName": "中山路1段、新站路",
+      "timestamp": "2026-12-28 06:31:19",
+      "lawCode": "TW-56-1",
+      "article": "道路交通管理處罰條例第56條第1項",
+      "violationTitle": "紅線或交岔路口十公尺內違規停車",
+      "reason": "[警報演練] 依據道路交通管理處罰條例第56條第1項：於中山路1段、新站路口監測到疑似「違規紅線停車」行為（車輛靜止停放於路緣紅線內側、斑馬線上方、槽化線或明顯佔據路口轉角十公尺範圍內。），系統已自動截圖標示並存檔。",
+      "targetType": "vehicle",
+      "severity": "high",
+      "fineRange": "NT$600 – NT$1,200",
+      "penaltyPoints": 0,
+      "confidence": 0.93,
+      "status": "confirmed",
+      "screenshotUrl": "/api/evidence/VIO-NWT0582-479647.jpg",
+      "boxes": [
+        {
+          "ymin": 440,
+          "xmin": 320,
+          "ymax": 685,
+          "xmax": 575,
+          "label": "違規紅線停車",
+          "isViolation": true,
+          "lawCode": "TW-56-1"
+        },
+        {
+          "ymin": 495,
+          "xmin": 615,
+          "ymax": 645,
+          "xmax": 745,
+          "label": "監測車流目標",
+          "isViolation": false
+        }
+      ],
+      "countsAtCapture": {
+        "cars": 8,
+        "motorcycles": 15,
+        "heavyVehicles": 1,
+        "pedestrians": 6
+      },
+      "sourceMode": "simulation",
+      "acknowledged": true,
+      "notes": ""
+    }
+  ],
+  "flowLogs": []
+}
