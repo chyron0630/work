@@ -2,7 +2,7 @@ import {
   CAMERA_METADATA,
   DetectedViolation,
   TrafficFlowLog,
-} from './taiwanTrafficLaws';
+} from './taiwanTrafficLaws.js';
 
 /**
  * Deterministic baseline hourly flow profile modeled after Banqiao Zhongshan Rd. Sec 1 & Xinzhan Rd.

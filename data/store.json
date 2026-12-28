@@ -322,11 +322,11 @@
       "cameraId": "NWT0582",
       "timestamp": "2026-12-28T16:07:40.085Z",
       "hourLabel": "00:00",
-      "cars": 70,
-      "motorcycles": 52,
+      "cars": 102,
+      "motorcycles": 93,
       "heavyVehicles": 3,
-      "pedestrians": 9,
-      "totalVolume": 134,
+      "pedestrians": 14,
+      "totalVolume": 212,
       "violationCount": 0,
       "congestionLevel": "smooth"
     }
